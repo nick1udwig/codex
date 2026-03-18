@@ -14,6 +14,8 @@ use crate::bottom_pane::popup_consts::standard_popup_hint_line;
 use crate::chatwidget::ChatWidget;
 use crate::chatwidget::ExternalEditorState;
 use crate::chatwidget::ThreadInputState;
+use crate::clipboard_paste::is_image_paste_key_event;
+use crate::clipboard_paste::paste_image_to_temp_png;
 use crate::cwd_prompt::CwdPromptAction;
 use crate::diff_render::DiffSummary;
 use crate::exec_command::strip_bash_lc_and_escape;
@@ -4030,7 +4032,38 @@ impl App {
         tui.frame_requester().schedule_frame();
     }
 
+    fn cancel_primed_backtrack_for_non_esc_key(&mut self, key_code: KeyCode) {
+        if key_code != KeyCode::Esc && self.backtrack.primed {
+            self.reset_backtrack_state();
+        }
+    }
+
     async fn handle_key_event(&mut self, tui: &mut tui::Tui, key_event: KeyEvent) {
+        if is_image_paste_key_event(key_event) {
+            self.cancel_primed_backtrack_for_non_esc_key(key_event.code);
+            tui.pause_events();
+            let pasted_image = paste_image_to_temp_png();
+            tui.resume_events();
+
+            match pasted_image {
+                Ok((path, info)) => {
+                    tracing::debug!(
+                        "pasted image size={}x{} format={}",
+                        info.width,
+                        info.height,
+                        info.encoded_format.label()
+                    );
+                    self.chat_widget.attach_image(path);
+                }
+                Err(err) => {
+                    tracing::warn!("failed to paste image: {err}");
+                    self.chat_widget
+                        .add_error_message(format!("Failed to paste image: {err}"));
+                }
+            }
+            return;
+        }
+
         // Some terminals, especially on macOS, encode Option+Left/Right as Option+b/f unless
         // enhanced keyboard reporting is available. We only treat those word-motion fallbacks as
         // agent-switch shortcuts when the composer is empty so we never steal the expected
@@ -4149,12 +4182,7 @@ impl App {
                 kind: KeyEventKind::Press | KeyEventKind::Repeat,
                 ..
             } => {
-                // Any non-Esc key press should cancel a primed backtrack.
-                // This avoids stale "Esc-primed" state after the user starts typing
-                // (even if they later backspace to empty).
-                if key_event.code != KeyCode::Esc && self.backtrack.primed {
-                    self.reset_backtrack_state();
-                }
+                self.cancel_primed_backtrack_for_non_esc_key(key_event.code);
                 self.chat_widget.handle_key_event(key_event);
             }
             _ => {
@@ -7505,6 +7533,22 @@ guardian_approval = true
         assert_eq!(app.pending_shutdown_exit_thread_id, Some(thread_id));
         assert!(matches!(control, AppRunControl::Continue));
         assert_eq!(op_rx.try_recv(), Ok(Op::Shutdown));
+    }
+
+    #[tokio::test]
+    async fn non_esc_key_cancels_primed_backtrack() {
+        let mut app = make_test_app().await;
+        app.backtrack.primed = true;
+        app.backtrack.overlay_preview_active = true;
+        app.backtrack.nth_user_message = 1;
+        app.backtrack_render_pending = true;
+
+        app.cancel_primed_backtrack_for_non_esc_key(KeyCode::Char('v'));
+
+        assert!(!app.backtrack.primed);
+        assert!(!app.backtrack.overlay_preview_active);
+        assert_eq!(app.backtrack.nth_user_message, usize::MAX);
+        assert!(!app.backtrack_render_pending);
     }
 
     #[tokio::test]

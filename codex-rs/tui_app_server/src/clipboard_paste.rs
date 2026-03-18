@@ -1,3 +1,7 @@
+use crossterm::event::KeyCode;
+use crossterm::event::KeyEvent;
+use crossterm::event::KeyEventKind;
+use crossterm::event::KeyModifiers;
 use std::path::Path;
 use std::path::PathBuf;
 use tempfile::Builder;
@@ -44,6 +48,19 @@ pub struct PastedImageInfo {
     pub width: u32,
     pub height: u32,
     pub encoded_format: EncodedImageFormat, // Always PNG for now.
+}
+
+pub(crate) fn is_image_paste_key_event(key_event: KeyEvent) -> bool {
+    matches!(
+        key_event,
+        KeyEvent {
+            code: KeyCode::Char(c),
+            modifiers,
+            kind: KeyEventKind::Press,
+            ..
+        } if modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+            && c.eq_ignore_ascii_case(&'v')
+    )
 }
 
 /// Capture image from system clipboard, encode to PNG, and return bytes + info.
@@ -352,6 +369,29 @@ fn normalize_windows_path(input: &str) -> Option<PathBuf> {
     }
 
     Some(PathBuf::from(input))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn image_paste_shortcut_accepts_ctrl_v() {
+        assert!(is_image_paste_key_event(KeyEvent::new(
+            KeyCode::Char('v'),
+            KeyModifiers::CONTROL,
+        )));
+    }
+
+    #[test]
+    fn image_paste_shortcut_rejects_non_press_events() {
+        assert!(!is_image_paste_key_event(KeyEvent {
+            code: KeyCode::Char('v'),
+            modifiers: KeyModifiers::CONTROL,
+            kind: KeyEventKind::Repeat,
+            state: crossterm::event::KeyEventState::empty(),
+        }));
+    }
 }
 
 /// Infer an image format for the provided path based on its extension.
