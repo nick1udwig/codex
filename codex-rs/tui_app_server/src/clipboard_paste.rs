@@ -104,25 +104,7 @@ pub fn paste_image_as_png() -> Result<(Vec<u8>, PastedImageInfo), PasteImageErro
         image::DynamicImage::ImageRgba8(rgba_img)
     };
 
-    let mut png: Vec<u8> = Vec::new();
-    {
-        let span =
-            tracing::debug_span!("encode_image", byte_length = tracing::field::Empty).entered();
-        let mut cursor = std::io::Cursor::new(&mut png);
-        dyn_img
-            .write_to(&mut cursor, image::ImageFormat::Png)
-            .map_err(|e| PasteImageError::EncodeFailed(e.to_string()))?;
-        span.record("byte_length", png.len());
-    }
-
-    Ok((
-        png,
-        PastedImageInfo {
-            width: dyn_img.width(),
-            height: dyn_img.height(),
-            encoded_format: EncodedImageFormat::Png,
-        },
-    ))
+    encode_dynamic_image_as_png(dyn_img).map_err(PasteImageError::EncodeFailed)
 }
 
 /// Android/Termux does not support arboard; return a clear error.
@@ -136,23 +118,8 @@ pub fn paste_image_as_png() -> Result<(Vec<u8>, PastedImageInfo), PasteImageErro
 /// Convenience: write to a temp file and return its path + info.
 #[cfg(not(target_os = "android"))]
 pub fn paste_image_to_temp_png() -> Result<(PathBuf, PastedImageInfo), PasteImageError> {
-    // First attempt: read image from system clipboard via arboard (native paths or image data).
     match paste_image_as_png() {
-        Ok((png, info)) => {
-            // Create a unique temporary file with a .png suffix to avoid collisions.
-            let tmp = Builder::new()
-                .prefix("codex-clipboard-")
-                .suffix(".png")
-                .tempfile()
-                .map_err(|e| PasteImageError::IoError(e.to_string()))?;
-            std::fs::write(tmp.path(), &png)
-                .map_err(|e| PasteImageError::IoError(e.to_string()))?;
-            // Persist the file (so it remains after the handle is dropped) and return its PathBuf.
-            let (_file, path) = tmp
-                .keep()
-                .map_err(|e| PasteImageError::IoError(e.error.to_string()))?;
-            Ok((path, info))
-        }
+        Ok((png, info)) => Ok((write_png_to_temp_file(&png)?, info)),
         Err(e) => {
             #[cfg(target_os = "linux")]
             {
@@ -164,6 +131,43 @@ pub fn paste_image_to_temp_png() -> Result<(PathBuf, PastedImageInfo), PasteImag
             }
         }
     }
+}
+
+#[cfg(not(target_os = "android"))]
+fn write_png_to_temp_file(png: &[u8]) -> Result<PathBuf, PasteImageError> {
+    let tmp = Builder::new()
+        .prefix("codex-clipboard-")
+        .suffix(".png")
+        .tempfile()
+        .map_err(|e| PasteImageError::IoError(e.to_string()))?;
+    std::fs::write(tmp.path(), png).map_err(|e| PasteImageError::IoError(e.to_string()))?;
+    let (_file, path) = tmp
+        .keep()
+        .map_err(|e| PasteImageError::IoError(e.error.to_string()))?;
+    Ok(path)
+}
+
+#[cfg(not(target_os = "android"))]
+fn encode_dynamic_image_as_png(
+    dyn_img: image::DynamicImage,
+) -> Result<(Vec<u8>, PastedImageInfo), String> {
+    let width = dyn_img.width();
+    let height = dyn_img.height();
+    let mut png = Vec::new();
+    let span = tracing::debug_span!("encode_image", byte_length = tracing::field::Empty).entered();
+    let mut cursor = std::io::Cursor::new(&mut png);
+    dyn_img
+        .write_to(&mut cursor, image::ImageFormat::Png)
+        .map_err(|err| err.to_string())?;
+    span.record("byte_length", png.len());
+    Ok((
+        png,
+        PastedImageInfo {
+            width,
+            height,
+            encoded_format: EncodedImageFormat::Png,
+        },
+    ))
 }
 
 /// Attempt WSL fallback for clipboard image paste.
