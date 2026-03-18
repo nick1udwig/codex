@@ -138,6 +138,8 @@ mod status;
 mod status_indicator_widget;
 mod streaming;
 mod style;
+#[cfg(target_os = "linux")]
+mod terminal_clipboard;
 mod terminal_palette;
 mod text_formatting;
 mod theme_picker;

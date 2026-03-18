@@ -6,7 +6,12 @@ use std::path::Path;
 use std::path::PathBuf;
 use tempfile::Builder;
 
-#[derive(Debug, Clone)]
+#[cfg(target_os = "linux")]
+use crate::terminal_clipboard::TerminalClipboardImageError;
+#[cfg(target_os = "linux")]
+use crate::terminal_clipboard::read_image_from_terminal_clipboard;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PasteImageError {
     ClipboardUnavailable(String),
     NoImage(String),
@@ -43,12 +48,16 @@ impl EncodedImageFormat {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PastedImageInfo {
     pub width: u32,
     pub height: u32,
     pub encoded_format: EncodedImageFormat, // Always PNG for now.
 }
+
+#[cfg(target_os = "linux")]
+const UNREACHABLE_X11_CLIPBOARD_ERROR: &str =
+    "X11 server connection timed out because it was unreachable";
 
 pub(crate) fn is_image_paste_key_event(key_event: KeyEvent) -> bool {
     matches!(
@@ -123,7 +132,7 @@ pub fn paste_image_to_temp_png() -> Result<(PathBuf, PastedImageInfo), PasteImag
         Err(e) => {
             #[cfg(target_os = "linux")]
             {
-                try_wsl_clipboard_fallback(&e).or(Err(e))
+                apply_linux_clipboard_fallbacks(e)
             }
             #[cfg(not(target_os = "linux"))]
             {
@@ -168,6 +177,76 @@ fn encode_dynamic_image_as_png(
             encoded_format: EncodedImageFormat::Png,
         },
     ))
+}
+
+#[cfg(target_os = "linux")]
+fn try_remote_terminal_clipboard_fallback()
+-> Result<(PathBuf, PastedImageInfo), TerminalClipboardImageError> {
+    tracing::debug!("attempting remote terminal clipboard fallback");
+    let remote_image = read_image_from_terminal_clipboard()?;
+    tracing::debug!(
+        "remote terminal clipboard returned mime={}",
+        remote_image.mime_type
+    );
+
+    let dyn_img = image::load_from_memory(&remote_image.bytes).map_err(|err| {
+        TerminalClipboardImageError::ReadFailed(format!(
+            "terminal returned invalid image data: {err}"
+        ))
+    })?;
+    let (png, info) = encode_dynamic_image_as_png(dyn_img).map_err(|err| {
+        TerminalClipboardImageError::ReadFailed(format!(
+            "failed to encode terminal clipboard image as PNG: {err}"
+        ))
+    })?;
+
+    let path = write_png_to_temp_file(&png).map_err(|err| {
+        TerminalClipboardImageError::ReadFailed(format!(
+            "failed to persist terminal clipboard image: {err}"
+        ))
+    })?;
+    Ok((path, info))
+}
+
+#[cfg(target_os = "linux")]
+fn should_try_remote_terminal_clipboard_fallback(error: &PasteImageError) -> bool {
+    (std::env::var_os("SSH_CONNECTION").is_some() || std::env::var_os("SSH_TTY").is_some())
+        && matches!(
+            error,
+            PasteImageError::ClipboardUnavailable(msg)
+                if msg.contains(UNREACHABLE_X11_CLIPBOARD_ERROR)
+        )
+}
+
+#[cfg(target_os = "linux")]
+fn remote_terminal_clipboard_fallback_error(
+    error: &PasteImageError,
+    remote_error: TerminalClipboardImageError,
+) -> PasteImageError {
+    match remote_error {
+        TerminalClipboardImageError::NoImage => {
+            PasteImageError::NoImage("remote terminal clipboard does not contain an image".into())
+        }
+        other => PasteImageError::ClipboardUnavailable(format!(
+            "{error}; remote terminal clipboard fallback failed: {other}",
+        )),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn apply_linux_clipboard_fallbacks(
+    error: PasteImageError,
+) -> Result<(PathBuf, PastedImageInfo), PasteImageError> {
+    let error = if should_try_remote_terminal_clipboard_fallback(&error) {
+        match try_remote_terminal_clipboard_fallback() {
+            Ok(result) => return Ok(result),
+            Err(remote_error) => remote_terminal_clipboard_fallback_error(&error, remote_error),
+        }
+    } else {
+        error
+    };
+
+    try_wsl_clipboard_fallback(&error).or(Err(error))
 }
 
 /// Attempt WSL fallback for clipboard image paste.
@@ -378,6 +457,7 @@ fn normalize_windows_path(input: &str) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pretty_assertions::assert_eq;
 
     #[test]
     fn image_paste_shortcut_accepts_ctrl_v() {
@@ -395,6 +475,36 @@ mod tests {
             kind: KeyEventKind::Repeat,
             state: crossterm::event::KeyEventState::empty(),
         }));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn remote_terminal_no_image_maps_to_no_image_error() {
+        let error = remote_terminal_clipboard_fallback_error(
+            &PasteImageError::ClipboardUnavailable("base clipboard failed".into()),
+            TerminalClipboardImageError::NoImage,
+        );
+
+        assert_eq!(
+            error,
+            PasteImageError::NoImage("remote terminal clipboard does not contain an image".into())
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn remote_terminal_failure_is_preserved_in_error() {
+        let error = remote_terminal_clipboard_fallback_error(
+            &PasteImageError::ClipboardUnavailable("base clipboard failed".into()),
+            TerminalClipboardImageError::ReadFailed("osc 5522 unavailable".into()),
+        );
+
+        assert_eq!(
+            error,
+            PasteImageError::ClipboardUnavailable(
+                "clipboard unavailable: base clipboard failed; remote terminal clipboard fallback failed: osc 5522 unavailable".into(),
+            )
+        );
     }
 }
 
