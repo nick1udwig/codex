@@ -1256,10 +1256,8 @@ See the Codex keymap documentation for supported actions and examples."
                         AppRunControl::Continue
                     }
                 };
-                if App::should_stop_waiting_for_initial_session(
-                    waiting_for_initial_session_configured,
-                    app.primary_thread_id,
-                ) && app.startup_resume.is_idle()
+                if app
+                    .should_stop_waiting_for_initial_session(waiting_for_initial_session_configured)
                 {
                     waiting_for_initial_session_configured = false;
                 }

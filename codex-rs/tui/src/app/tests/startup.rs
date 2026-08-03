@@ -75,8 +75,9 @@ fn startup_paused_goal_prompt_gate_is_only_for_quiet_resume() {
     ));
 }
 
-#[test]
-fn startup_waiting_gate_holds_active_thread_events_until_primary_thread_configured() {
+#[tokio::test]
+async fn startup_waiting_gate_holds_active_thread_events_until_primary_thread_configured() {
+    let mut app = make_test_app().await;
     let mut wait_for_initial_session =
         App::should_wait_for_initial_session(&SessionSelection::StartFresh);
     assert_eq!(wait_for_initial_session, true);
@@ -89,14 +90,22 @@ fn startup_waiting_gate_holds_active_thread_events_until_primary_thread_configur
     );
 
     assert_eq!(
-        App::should_stop_waiting_for_initial_session(
-            wait_for_initial_session,
-            /*primary_thread_id*/ None
-        ),
+        app.should_stop_waiting_for_initial_session(wait_for_initial_session),
         false
     );
-    if App::should_stop_waiting_for_initial_session(wait_for_initial_session, Some(ThreadId::new()))
-    {
+    let thread_id = ThreadId::new();
+    app.primary_thread_id = Some(thread_id);
+    app.startup_resume = startup_resume::StartupResumeState::pending(
+        crate::resume_picker::SessionTarget {
+            path: Some(PathBuf::from("/tmp/restore")),
+            thread_id,
+            history_mode: ThreadHistoryMode::Legacy,
+        },
+        /*prompt_for_paused_goal*/ false,
+    );
+    assert!(!app.should_stop_waiting_for_initial_session(wait_for_initial_session));
+    app.startup_resume = startup_resume::StartupResumeState::Idle;
+    if app.should_stop_waiting_for_initial_session(wait_for_initial_session) {
         wait_for_initial_session = false;
     }
     assert_eq!(wait_for_initial_session, false);

@@ -1449,10 +1449,12 @@ impl App {
     }
 
     pub(super) fn should_stop_waiting_for_initial_session(
+        &self,
         waiting_for_initial_session_configured: bool,
-        primary_thread_id: Option<ThreadId>,
     ) -> bool {
-        waiting_for_initial_session_configured && primary_thread_id.is_some()
+        waiting_for_initial_session_configured
+            && self.primary_thread_id.is_some()
+            && self.startup_resume.is_idle()
     }
 
     #[allow(clippy::too_many_arguments)]
