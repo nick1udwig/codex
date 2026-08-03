@@ -1,0 +1,9 @@
+---
+source: tui/src/app/tests/startup_resume.rs
+expression: "render_chat_widget_for_snapshot(&mut app, 80)"
+---
+
+
+› continue while loading
+
+  gpt-test default · /tmp/project

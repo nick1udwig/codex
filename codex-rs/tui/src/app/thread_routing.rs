@@ -17,7 +17,11 @@ impl App {
         for side_thread_id in side_thread_ids {
             self.discard_side_thread(app_server, side_thread_id).await;
         }
-        if let Some(thread_id) = self.chat_widget.thread_id() {
+        if let Some(thread_id) = self
+            .chat_widget
+            .thread_id()
+            .or(self.startup_resume.thread_id())
+        {
             if let Err(err) = app_server.thread_unsubscribe(thread_id).await {
                 tracing::warn!("failed to unsubscribe thread {thread_id}: {err}");
             }
@@ -163,14 +167,18 @@ impl App {
     /// navigation both follow what the user is actually looking at, not whichever thread most
     /// recently began switching.
     pub(super) fn current_displayed_thread_id(&self) -> Option<ThreadId> {
-        self.active_thread_id.or(self.chat_widget.thread_id())
+        self.active_thread_id
+            .or(self.chat_widget.thread_id())
+            .or(self.startup_resume.thread_id())
     }
 
     pub(super) fn ignore_same_thread_resume(
         &mut self,
         target_session: &crate::resume_picker::SessionTarget,
     ) -> bool {
-        if self.active_thread_id != Some(target_session.thread_id) {
+        if self.active_thread_id != Some(target_session.thread_id)
+            && self.startup_resume.thread_id() != Some(target_session.thread_id)
+        {
             return false;
         };
 
@@ -425,7 +433,7 @@ impl App {
         app_server: &mut AppServerSession,
         op: AppCommand,
     ) -> Result<()> {
-        let Some(thread_id) = self.active_thread_id else {
+        let Some(thread_id) = self.active_thread_id.or(self.startup_resume.thread_id()) else {
             self.chat_widget
                 .add_error_message("No active thread is available.".to_string());
             return Ok(());
@@ -1419,7 +1427,7 @@ impl App {
     pub(super) fn should_wait_for_initial_session(session_selection: &SessionSelection) -> bool {
         matches!(
             session_selection,
-            SessionSelection::StartFresh | SessionSelection::Exit
+            SessionSelection::StartFresh | SessionSelection::Resume(_) | SessionSelection::Exit
         )
     }
 

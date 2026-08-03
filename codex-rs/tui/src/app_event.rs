@@ -253,6 +253,18 @@ pub(crate) enum AppEvent {
         result: Result<AppServerStartedThread, String>,
     },
 
+    /// Result of the startup thread resume that ran while the composer was already usable.
+    StartupThreadResumed {
+        thread_id: ThreadId,
+        result: Result<crate::app_server_session::StartupResumeOutcome, String>,
+    },
+
+    /// Apply another time-budgeted canonical startup replay slice.
+    AdvanceStartupResumeReplay,
+
+    /// Commit canonical startup history after its final replay-emitted event has been applied.
+    FinishStartupResumeReplay,
+
     /// Clear the terminal UI (screen + scrollback), start a fresh session, and keep the
     /// previous chat resumable.
     ClearUi {

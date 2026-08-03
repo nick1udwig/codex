@@ -37,6 +37,8 @@ use crate::chatwidget::ChatWidget;
 use crate::chatwidget::ExternalEditorState;
 use crate::chatwidget::ReplayKind;
 use crate::chatwidget::ThreadInputState;
+use crate::chatwidget::ThreadReplay;
+use crate::chatwidget::UserMessage;
 use crate::cwd_prompt::CwdPromptAction;
 use crate::diff_render::DiffSummary;
 use crate::exec_command::split_command_string;
@@ -224,6 +226,7 @@ mod session_lifecycle;
 mod side;
 mod startup_prompts;
 mod thread_attach;
+mod startup_resume;
 mod thread_events;
 mod thread_goal_actions;
 mod thread_routing;
@@ -586,6 +589,7 @@ pub(crate) struct App {
     pending_primary_events: VecDeque<ThreadBufferedEvent>,
     pending_app_server_requests: PendingAppServerRequests,
     pending_startup_thread_start: bool,
+    startup_resume: startup_resume::StartupResumeState,
     /// Invalidates in-flight full rate-limit reads when a newer rolling hard stop arrives.
     rate_limit_hard_stop_generation: u64,
     // Serialize plugin enablement writes per plugin so stale completions cannot
@@ -898,6 +902,17 @@ impl App {
             &session_selection,
             SessionSelection::StartFresh | SessionSelection::Exit
         );
+        let startup_resume = match &session_selection {
+            SessionSelection::Resume(target_session) => {
+                startup_resume::StartupResumeState::pending(
+                    target_session.clone(),
+                    should_prompt_for_paused_goal_after_startup_resume,
+                )
+            }
+            SessionSelection::StartFresh | SessionSelection::Fork(_) | SessionSelection::Exit => {
+                startup_resume::StartupResumeState::Idle
+            }
+        };
         let (mut chat_widget, initial_started_thread) = match session_selection {
             SessionSelection::StartFresh | SessionSelection::Exit => {
                 spawn_startup_thread_start(&app_server, config.clone(), app_event_tx.clone());
@@ -941,30 +956,15 @@ impl App {
                     &config,
                     &harness_overrides,
                 );
-                let resumed = crate::app_server_session::resume_thread_for_startup(
+                startup_resume::spawn_startup_thread_resume(
                     app_server.background_resume_request(
                         config.clone(),
                         target_session.thread_id,
                         target_session.history_mode,
                         model_settings,
                     ),
-                )
-                .await
-                .map_err(|err| session_start_error("resume", &target_session, err))?;
-                let resumed = match resumed {
-                    crate::app_server_session::StartupResumeOutcome::Resumed(resumed) => resumed,
-                    crate::app_server_session::StartupResumeOutcome::FastResumeUnsupported {
-                        thread_id,
-                    } => {
-                        return Err(session_start_error(
-                            "resume",
-                            &target_session,
-                            color_eyre::eyre::eyre!(
-                                "fast resume is unsupported for thread {thread_id}"
-                            ),
-                        ));
-                    }
-                };
+                    app_event_tx.clone(),
+                );
                 let init = crate::chatwidget::ChatWidgetInit {
                     config: config.clone(),
                     frame_requester: tui.frame_requester(),
@@ -992,7 +992,9 @@ impl App {
                         .clone(),
                     session_telemetry: session_telemetry.clone(),
                 };
-                (ChatWidget::new_with_app_event(init), Some(resumed))
+                let mut chat_widget = ChatWidget::new_with_app_event(init);
+                chat_widget.set_queue_submissions_until_session_configured(/*queue*/ true);
+                (chat_widget, None)
             }
             SessionSelection::Fork(target_session) => {
                 session_telemetry.counter(
@@ -1100,6 +1102,7 @@ See the Codex keymap documentation for supported actions and examples."
             pending_primary_events: VecDeque::new(),
             pending_app_server_requests: PendingAppServerRequests::default(),
             pending_startup_thread_start,
+            startup_resume,
             rate_limit_hard_stop_generation: 0,
             pending_plugin_enabled_writes: HashMap::new(),
             pending_hook_enabled_writes: HashMap::new(),
@@ -1259,7 +1262,8 @@ See the Codex keymap documentation for supported actions and examples."
                 if App::should_stop_waiting_for_initial_session(
                     waiting_for_initial_session_configured,
                     app.primary_thread_id,
-                ) {
+                ) && app.startup_resume.is_idle()
+                {
                     waiting_for_initial_session_configured = false;
                 }
                 match control {

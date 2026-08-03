@@ -78,6 +78,7 @@ pub(crate) struct PaginatedBackgroundResume {
 
 /// Result of activating and hydrating a known-paginated startup thread.
 #[allow(clippy::large_enum_variant)]
+#[derive(Debug)]
 pub(crate) enum StartupResumeOutcome {
     Resumed(AppServerStartedThread),
     FastResumeUnsupported { thread_id: ThreadId },
@@ -110,6 +111,10 @@ impl AppServerSession {
 }
 
 impl BackgroundResumeRequest {
+    pub(crate) fn thread_id(&self) -> ThreadId {
+        self.thread_id
+    }
+
     /// Resume the thread and capture its canonical history in a single request.
     ///
     /// Issuing a metadata-only resume followed by a second full resume would create an overlap

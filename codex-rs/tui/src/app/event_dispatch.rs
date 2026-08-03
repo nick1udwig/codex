@@ -33,6 +33,16 @@ impl App {
                 self.handle_startup_thread_started(app_server, result)
                     .await?;
             }
+            AppEvent::StartupThreadResumed { thread_id, result } => {
+                self.handle_startup_thread_resumed(app_server, thread_id, result)
+                    .await?;
+            }
+            AppEvent::AdvanceStartupResumeReplay => {
+                self.advance_startup_resume_replay();
+            }
+            AppEvent::FinishStartupResumeReplay => {
+                self.finish_startup_resume_replay(tui, app_server).await;
+            }
             AppEvent::ClearUi { name } => {
                 self.clear_terminal_ui(tui, /*redraw_header*/ false)?;
                 self.reset_app_ui_state_after_clear();
@@ -435,6 +445,14 @@ impl App {
                 return Ok(AppRunControl::Exit(ExitReason::Fatal(message)));
             }
             AppEvent::CodexOp(op) => {
+                if self.startup_resume.blocks(&op) {
+                    self.chat_widget.add_info_message(
+                        "This session is still resuming; try that command again when its transcript is ready."
+                            .to_string(),
+                        /*hint*/ None,
+                    );
+                    return Ok(AppRunControl::Continue);
+                }
                 let is_user_turn = matches!(&op, AppCommand::UserTurn { .. });
                 if is_user_turn {
                     self.handle_draw_pre_render(tui)?;

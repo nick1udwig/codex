@@ -152,7 +152,15 @@ async fn initial_message_replay_preserves_queued_input_across_interrupted_turn()
 
 #[tokio::test]
 async fn replay_slice_budget_counts_items_not_turn_boundaries() {
-    let (mut chat, mut rx, _ops) = make_chatwidget_manual(/*model_override*/ None).await;
+    let (frame_requester, mut draw_rx) = FrameRequester::test_channel();
+    let (mut chat, mut rx, _ops) = make_chatwidget_manual_with_auth(
+        /*model_override*/ None,
+        /*has_chatgpt_account*/ false,
+        /*has_codex_backend_auth*/ false,
+        frame_requester,
+    )
+    .await;
+    while draw_rx.try_recv().is_ok() {}
     let empty_turn = |turn_id: &str| {
         app_server_turn(
             turn_id,
@@ -190,6 +198,10 @@ async fn replay_slice_budget_counts_items_not_turn_boundaries() {
             .collect::<String>(),
         "\n› one replayed item\n\n",
     );
+    assert!(draw_rx.try_recv().is_ok());
+    assert!(draw_rx.try_recv().is_err());
+    chat.request_redraw();
+    assert!(draw_rx.try_recv().is_ok());
     assert!(chat.replay_thread_turns_step_until(
         &mut replay,
         ReplayKind::ResumeInitialMessages,

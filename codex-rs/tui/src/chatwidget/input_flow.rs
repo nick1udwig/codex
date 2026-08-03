@@ -135,6 +135,9 @@ impl ChatWidget {
 
     /// If idle and there are queued inputs, submit exactly one to start the next turn.
     pub(crate) fn maybe_send_next_queued_input(&mut self) -> bool {
+        if !self.is_session_configured() {
+            return false;
+        }
         if self.input_queue.suppress_queue_autosend {
             return false;
         }

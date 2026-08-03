@@ -5,6 +5,11 @@
 
 use super::*;
 use std::sync::Arc;
+use std::time::Duration;
+use std::time::Instant;
+
+/// Amount of event-loop time one resumable replay slice may consume.
+const THREAD_REPLAY_SLICE_BUDGET: Duration = Duration::from_millis(3);
 
 /// Resumable cursor over the turns of a thread replay.
 ///
@@ -55,6 +60,21 @@ impl ChatWidget {
     ) {
         let mut replay = ThreadReplay::new(turns.into());
         let _ = self.replay_thread_turns_step_until(&mut replay, replay_kind, |_| false);
+    }
+
+    /// Apply a bounded slice of `replay` and report whether the replay is now complete.
+    ///
+    /// A single item stays atomic, but large turns and threads are split across calls so callers
+    /// can service input and draw events while history is still being applied.
+    pub(crate) fn replay_thread_turns_step(
+        &mut self,
+        replay: &mut ThreadReplay,
+        replay_kind: ReplayKind,
+    ) -> bool {
+        let deadline = Instant::now() + THREAD_REPLAY_SLICE_BUDGET;
+        self.replay_thread_turns_step_until(replay, replay_kind, |_items_replayed| {
+            Instant::now() >= deadline
+        })
     }
 
     /// Replay until `should_yield` requests control back.

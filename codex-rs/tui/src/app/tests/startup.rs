@@ -6,7 +6,7 @@ use crossterm::event::KeyModifiers;
 use pretty_assertions::assert_eq;
 
 #[test]
-fn startup_waiting_gate_is_only_for_fresh_or_exit_session_selection() {
+fn startup_waiting_gate_includes_async_resume() {
     assert_eq!(
         App::should_wait_for_initial_session(&SessionSelection::StartFresh),
         true
@@ -23,7 +23,7 @@ fn startup_waiting_gate_is_only_for_fresh_or_exit_session_selection() {
                 history_mode: ThreadHistoryMode::Legacy,
             }
         )),
-        false
+        true
     );
     assert_eq!(
         App::should_wait_for_initial_session(&SessionSelection::Fork(
@@ -111,7 +111,7 @@ fn startup_waiting_gate_holds_active_thread_events_until_primary_thread_configur
 }
 
 #[test]
-fn startup_waiting_gate_not_applied_for_resume_or_fork_session_selection() {
+fn startup_waiting_gate_is_applied_for_resume_but_not_fork() {
     let wait_for_resume = App::should_wait_for_initial_session(&SessionSelection::Resume(
         crate::resume_picker::SessionTarget {
             path: Some(PathBuf::from("/tmp/restore")),
@@ -124,7 +124,7 @@ fn startup_waiting_gate_not_applied_for_resume_or_fork_session_selection() {
             wait_for_resume,
             /*has_active_thread_receiver*/ true
         ),
-        true
+        false
     );
     let wait_for_fork = App::should_wait_for_initial_session(&SessionSelection::Fork(
         crate::resume_picker::SessionTarget {

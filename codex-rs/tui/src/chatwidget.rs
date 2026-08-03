@@ -396,6 +396,7 @@ pub(crate) use self::rate_limits::limit_label_for_window;
 mod reasoning_shortcuts;
 mod rendering;
 mod replay;
+pub(crate) use self::replay::ThreadReplay;
 mod review;
 mod review_popups;
 use self::review::ReviewState;

@@ -138,6 +138,7 @@ impl FrameRequester {
             let _ = self.frame_schedule_tx.send(deadline);
         }
     }
+
 }
 
 #[cfg(test)]

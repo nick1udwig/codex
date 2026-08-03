@@ -170,6 +170,16 @@ pub(crate) fn log_inbound_app_event(event: &AppEvent) {
             });
             LOGGER.write_json_line(value);
         }
+        AppEvent::StartupThreadResumed { thread_id, result } => {
+            LOGGER.write_json_line(json!({
+                "ts": now_ts(),
+                "dir": "to_tui",
+                "kind": "app_event",
+                "variant": "StartupThreadResumed",
+                "thread_id": thread_id,
+                "ok": result.is_ok(),
+            }));
+        }
         AppEvent::PetPreviewLoaded { request_id, result } => {
             let value = json!({
                 "ts": now_ts(),

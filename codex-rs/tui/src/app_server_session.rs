@@ -6,6 +6,7 @@
 mod fs;
 mod startup_resume;
 
+pub(crate) use startup_resume::BackgroundResumeRequest;
 pub(crate) use startup_resume::StartupResumeOutcome;
 pub(crate) use startup_resume::resume_thread_for_startup;
 

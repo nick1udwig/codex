@@ -46,6 +46,14 @@ impl ChatWidget {
         previous
     }
 
+    pub(crate) fn take_initial_user_message(&mut self) -> Option<UserMessage> {
+        self.initial_user_message.take()
+    }
+
+    pub(crate) fn set_initial_user_message(&mut self, initial_user_message: Option<UserMessage>) {
+        self.initial_user_message = initial_user_message;
+    }
+
     pub(crate) fn set_initial_user_message_submit_suppressed(&mut self, suppressed: bool) {
         self.suppress_initial_user_message_submit = suppressed;
     }
@@ -333,6 +341,12 @@ impl ChatWidget {
             merge_user_messages(messages),
             pending_pastes,
         ));
+    }
+
+    pub(crate) fn restore_pending_messages_to_composer(&mut self) {
+        if let Some(composer) = self.drain_pending_messages_for_restore() {
+            self.restore_composer_state(composer);
+        }
     }
 
     pub(super) fn restore_composer_state(&mut self, composer: ThreadComposerState) {
