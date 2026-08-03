@@ -12,6 +12,9 @@
 //! [“Actors with Tokio”](https://ryhl.io/blog/actors-with-tokio/), with a
 //! dedicated scheduler task and lightweight request handles.
 
+use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::MutexGuard;
 use std::time::Duration;
 use std::time::Instant;
 
@@ -30,6 +33,49 @@ use super::frame_rate_limiter::FrameRateLimiter;
 #[derive(Clone, Debug)]
 pub struct FrameRequester {
     frame_schedule_tx: mpsc::UnboundedSender<Instant>,
+    suppression: Arc<Mutex<FrameSuppressionState>>,
+}
+
+/// Restores frame requests for one requester scope when dropped.
+pub(crate) struct FrameSuppression {
+    frame_schedule_tx: mpsc::UnboundedSender<Instant>,
+    suppression: Arc<Mutex<FrameSuppressionState>>,
+}
+
+#[derive(Debug, Default)]
+struct FrameSuppressionState {
+    depth: usize,
+    deferred_deadline: Option<Instant>,
+}
+
+fn lock_suppression(
+    suppression: &Mutex<FrameSuppressionState>,
+) -> MutexGuard<'_, FrameSuppressionState> {
+    suppression
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+impl Drop for FrameSuppression {
+    fn drop(&mut self) {
+        let deferred_deadline = {
+            let mut suppression = lock_suppression(&self.suppression);
+            debug_assert!(suppression.depth > 0, "frame suppression depth underflowed");
+            if suppression.depth == 0 {
+                None
+            } else {
+                suppression.depth -= 1;
+                if suppression.depth == 0 {
+                    suppression.deferred_deadline.take()
+                } else {
+                    None
+                }
+            }
+        };
+        if let Some(deadline) = deferred_deadline {
+            let _ = self.frame_schedule_tx.send(deadline);
+        }
+    }
 }
 
 impl FrameRequester {
@@ -42,17 +88,55 @@ impl FrameRequester {
         tokio::spawn(scheduler.run());
         Self {
             frame_schedule_tx: tx,
+            suppression: Arc::new(Mutex::new(FrameSuppressionState::default())),
         }
     }
 
     /// Schedule a frame draw as soon as possible.
     pub fn schedule_frame(&self) {
-        let _ = self.frame_schedule_tx.send(Instant::now());
+        self.schedule_at(Instant::now());
     }
 
     /// Schedule a frame draw to occur after the specified duration.
     pub fn schedule_frame_in(&self, dur: Duration) {
-        let _ = self.frame_schedule_tx.send(Instant::now() + dur);
+        self.schedule_at(Instant::now() + dur);
+    }
+    /// Create a suppression scope that shares the scheduler but not suppression state.
+    pub(crate) fn new_scope(&self) -> Self {
+        Self {
+            frame_schedule_tx: self.frame_schedule_tx.clone(),
+            suppression: Arc::new(Mutex::new(FrameSuppressionState::default())),
+        }
+    }
+
+    /// Suppress frame requests from this scope and its clones until the guard is dropped.
+    pub(crate) fn suppress(&self) -> FrameSuppression {
+        let mut suppression = lock_suppression(&self.suppression);
+        suppression.depth += 1;
+        drop(suppression);
+        FrameSuppression {
+            frame_schedule_tx: self.frame_schedule_tx.clone(),
+            suppression: Arc::clone(&self.suppression),
+        }
+    }
+
+    fn schedule_at(&self, deadline: Instant) {
+        let send_now = {
+            let mut suppression = lock_suppression(&self.suppression);
+            if suppression.depth == 0 {
+                true
+            } else {
+                suppression.deferred_deadline = Some(
+                    suppression
+                        .deferred_deadline
+                        .map_or(deadline, |current| current.min(deadline)),
+                );
+                false
+            }
+        };
+        if send_now {
+            let _ = self.frame_schedule_tx.send(deadline);
+        }
     }
 }
 
@@ -63,6 +147,7 @@ impl FrameRequester {
         let (tx, _rx) = mpsc::unbounded_channel();
         FrameRequester {
             frame_schedule_tx: tx,
+            suppression: Arc::new(Mutex::new(FrameSuppressionState::default())),
         }
     }
 }
@@ -140,10 +225,36 @@ mod tests {
             (
                 FrameRequester {
                     frame_schedule_tx: tx,
+                    suppression: Arc::new(Mutex::new(FrameSuppressionState::default())),
                 },
                 rx,
             )
         }
+    }
+
+    #[test]
+    fn suppression_is_nested_and_local_to_one_scope() {
+        let (requester, mut requests) = FrameRequester::test_channel();
+        let scoped = requester.new_scope();
+        let scoped_clone = scoped.clone();
+
+        let outer = scoped.suppress();
+        let inner = scoped.suppress();
+        scoped.schedule_frame();
+        scoped_clone.schedule_frame_in(Duration::from_millis(1));
+        requester.schedule_frame();
+        assert!(requests.try_recv().is_ok());
+        assert!(requests.try_recv().is_err());
+
+        drop(inner);
+        assert!(requests.try_recv().is_err());
+        drop(outer);
+        let deferred = requests.try_recv().expect("coalesced suppressed request");
+
+        scoped.schedule_frame();
+        let immediate = requests.try_recv().expect("request after suppression");
+        assert!(deferred <= immediate);
+        assert!(requests.try_recv().is_err());
     }
 
     #[tokio::test(flavor = "current_thread", start_paused = true)]

@@ -96,6 +96,9 @@ impl ChatWidget {
             app_event_tx.clone(),
             pet_http_client.clone(),
         );
+        // Chat-widget replay may suppress its own redraws briefly. Give the widget and its child
+        // views a shared scope so unrelated TUI holders and background startup work stay live.
+        let frame_requester = frame_requester.new_scope();
         let mut widget = Self {
             app_event_tx: app_event_tx.clone(),
             frame_requester: frame_requester.clone(),

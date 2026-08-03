@@ -6,7 +6,46 @@ use std::collections::VecDeque;
 use super::user_messages::remap_colliding_paste_placeholders;
 use super::*;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct InputSubmissionSuppression {
+    suppress_initial_user_message_submit: bool,
+    suppress_queue_autosend: bool,
+}
+
+impl InputSubmissionSuppression {
+    #[cfg(test)]
+    pub(crate) const UNSUPPRESSED: Self = Self {
+        suppress_initial_user_message_submit: false,
+        suppress_queue_autosend: false,
+    };
+
+    pub(crate) const FOR_THREAD_ATTACH: Self = Self {
+        suppress_initial_user_message_submit: true,
+        suppress_queue_autosend: true,
+    };
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum InterruptedTurnInputHandling {
+    Preserve,
+    Restore,
+}
+
 impl ChatWidget {
+    pub(crate) fn replace_input_submission_suppression(
+        &mut self,
+        suppression: InputSubmissionSuppression,
+    ) -> InputSubmissionSuppression {
+        let previous = InputSubmissionSuppression {
+            suppress_initial_user_message_submit: self.suppress_initial_user_message_submit,
+            suppress_queue_autosend: self.input_queue.suppress_queue_autosend,
+        };
+        self.suppress_initial_user_message_submit =
+            suppression.suppress_initial_user_message_submit;
+        self.input_queue.suppress_queue_autosend = suppression.suppress_queue_autosend;
+        previous
+    }
+
     pub(crate) fn set_initial_user_message_submit_suppressed(&mut self, suppressed: bool) {
         self.suppress_initial_user_message_submit = suppressed;
     }
@@ -122,11 +161,19 @@ impl ChatWidget {
     /// When there are queued user messages, restore them into the composer
     /// separated by newlines rather than auto-submitting the next one.
     pub(super) fn on_interrupted_turn(&mut self, reason: TurnAbortReason) {
+        self.on_interrupted_turn_with_input_handling(reason, InterruptedTurnInputHandling::Restore);
+    }
+
+    pub(super) fn on_interrupted_turn_with_input_handling(
+        &mut self,
+        reason: TurnAbortReason,
+        input_handling: InterruptedTurnInputHandling,
+    ) {
         // Finalize, log a gentle prompt, and clear running state.
         self.finalize_turn();
+        let restore_pending_input = input_handling == InterruptedTurnInputHandling::Restore;
         let send_pending_steers_immediately =
-            self.input_queue.submit_pending_steers_after_interrupt;
-        self.input_queue.submit_pending_steers_after_interrupt = false;
+            restore_pending_input && self.input_queue.submit_pending_steers_after_interrupt;
         if self.interrupted_turn_notice_mode != InterruptedTurnNoticeMode::Suppress {
             if send_pending_steers_immediately {
                 self.add_to_history(history_cell::new_info_event(
@@ -140,6 +187,13 @@ impl ChatWidget {
             }
         }
 
+        if !restore_pending_input {
+            self.refresh_pending_input_preview();
+            self.request_redraw();
+            return;
+        }
+
+        self.input_queue.submit_pending_steers_after_interrupt = false;
         // The server has already discarded pending input by the time the
         // interrupted turn reaches the UI, so any unacknowledged steers still
         // tracked here must be restored locally instead of waiting for a later commit.

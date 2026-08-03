@@ -66,7 +66,7 @@ async fn switching_from_ultra_thread_restores_configured_plan_effort() {
     app.replay_thread_snapshot(
         ThreadEventSnapshot {
             session: Some(ultra_session),
-            turns: Vec::new(),
+            turns: Vec::new().into(),
             events: Vec::new(),
             input_state: None,
         },
@@ -75,7 +75,7 @@ async fn switching_from_ultra_thread_restores_configured_plan_effort() {
     app.replay_thread_snapshot(
         ThreadEventSnapshot {
             session: Some(normal_session),
-            turns: Vec::new(),
+            turns: Vec::new().into(),
             events: Vec::new(),
             input_state: None,
         },

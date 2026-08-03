@@ -4,7 +4,6 @@
 //! channels, submits thread-scoped operations through the app server, and replays buffered events
 //! when the visible thread changes.
 
-use super::session_lifecycle::ThreadAttachPresentation;
 use super::*;
 use crate::chatwidget::ThreadInputStateRestoreMode;
 use crate::session_resume::read_session_model;
@@ -1212,87 +1211,6 @@ impl App {
         Ok(())
     }
 
-    pub(super) async fn enqueue_primary_thread_session(
-        &mut self,
-        session: ThreadSessionState,
-        turns: Vec<Turn>,
-    ) -> Result<()> {
-        self.enqueue_primary_thread_session_with_presentation(
-            session,
-            turns,
-            ThreadAttachPresentation::SessionLineage,
-        )
-        .await
-    }
-
-    pub(super) async fn enqueue_primary_thread_session_with_presentation(
-        &mut self,
-        session: ThreadSessionState,
-        turns: Vec<Turn>,
-        presentation: ThreadAttachPresentation,
-    ) -> Result<()> {
-        let thread_id = session.thread_id;
-        self.primary_thread_id = Some(thread_id);
-        self.primary_session_configured = Some(session.clone());
-        self.upsert_agent_picker_thread(
-            thread_id, /*agent_nickname*/ None, /*agent_role*/ None,
-            /*is_closed*/ false,
-        );
-        let channel = self.ensure_thread_channel(thread_id);
-        {
-            let mut store = channel.store.lock().await;
-            store.set_session(session.clone(), turns.clone());
-        }
-        self.activate_thread_channel(thread_id).await;
-        self.chat_widget
-            .set_initial_user_message_submit_suppressed(/*suppressed*/ true);
-        match presentation {
-            ThreadAttachPresentation::SessionLineage => {
-                self.chat_widget.handle_thread_session(session);
-            }
-            ThreadAttachPresentation::PromptEdit => {
-                self.chat_widget.handle_prompt_edit_thread_session(session);
-            }
-        }
-        let should_buffer_initial_replay = !turns.is_empty();
-        if should_buffer_initial_replay {
-            self.app_event_tx
-                .send(AppEvent::BeginInitialHistoryReplayBuffer);
-        }
-        self.chat_widget
-            .replay_thread_turns(turns, ReplayKind::ResumeInitialMessages);
-        if should_buffer_initial_replay {
-            self.app_event_tx
-                .send(AppEvent::EndInitialHistoryReplayBuffer);
-        }
-        if matches!(presentation, ThreadAttachPresentation::PromptEdit) {
-            self.chat_widget.emit_prompt_edit_thread_event();
-        }
-        let pending = std::mem::take(&mut self.pending_primary_events);
-        for pending_event in pending {
-            match pending_event {
-                ThreadBufferedEvent::Notification(notification) => {
-                    self.enqueue_thread_notification(thread_id, *notification)
-                        .await?;
-                }
-                ThreadBufferedEvent::Request(request) => {
-                    self.enqueue_thread_request(thread_id, *request).await?;
-                }
-                ThreadBufferedEvent::HistoryEntryResponse(event) => {
-                    self.enqueue_thread_history_entry_response(thread_id, event)
-                        .await?;
-                }
-                ThreadBufferedEvent::FeedbackSubmission(event) => {
-                    self.enqueue_thread_feedback_event(thread_id, event).await;
-                }
-            }
-        }
-        self.chat_widget
-            .set_initial_user_message_submit_suppressed(/*suppressed*/ false);
-        self.chat_widget.submit_initial_user_message_if_pending();
-        Ok(())
-    }
-
     pub(super) async fn enqueue_primary_thread_notification(
         &mut self,
         notification: ServerNotification,
@@ -1377,19 +1295,14 @@ impl App {
             store.rebase_buffer_after_session_refresh();
         }
         snapshot.session = Some(session);
-        snapshot.turns = turns;
+        snapshot.turns = turns.into();
         snapshot
             .events
             .retain(ThreadEventStore::event_survives_session_refresh);
     }
 
-    /// Opens the `/agent` picker after refreshing cached labels for known threads.
-    ///
-    /// The picker state is derived from long-lived thread channels plus best-effort metadata
-    /// refreshes from the backend. Refresh failures are treated as "thread is only inspectable by
-    /// historical id now" and converted into closed picker entries instead of deleting them, so
-    /// the stable traversal order remains intact for review and keyboard navigation.
-    pub(super) async fn drain_active_thread_events(&mut self, tui: &mut tui::Tui) -> Result<()> {
+    /// Apply every event currently waiting for the visible thread, in receiver order.
+    pub(super) async fn drain_active_thread_events(&mut self) -> Result<()> {
         let Some(mut rx) = self.active_thread_rx.take() else {
             return Ok(());
         };
@@ -1413,7 +1326,7 @@ impl App {
         }
 
         if self.backtrack_render_pending {
-            tui.frame_requester().schedule_frame();
+            self.chat_widget.request_redraw();
         }
         Ok(())
     }

@@ -11,7 +11,7 @@ use std::borrow::Cow;
 #[derive(Debug, Clone)]
 pub(super) struct ThreadEventSnapshot {
     pub(super) session: Option<ThreadSessionState>,
-    pub(super) turns: Vec<Turn>,
+    pub(super) turns: Arc<[Turn]>,
     pub(super) events: Vec<ThreadBufferedEvent>,
     pub(super) input_state: Option<ThreadInputState>,
 }
@@ -41,7 +41,7 @@ pub(super) enum ThreadEventAttachment {
 #[derive(Debug)]
 pub(super) struct ThreadEventStore {
     pub(super) session: Option<ThreadSessionState>,
-    pub(super) turns: Vec<Turn>,
+    pub(super) turns: Arc<[Turn]>,
     pub(super) buffer: VecDeque<ThreadBufferedEvent>,
     pub(super) pending_interactive_replay: PendingInteractiveReplayState,
     pub(super) active_turn_id: Option<String>,
@@ -68,7 +68,7 @@ impl ThreadEventStore {
     pub(super) fn new(capacity: usize) -> Self {
         Self {
             session: None,
-            turns: Vec::new(),
+            turns: Arc::default(),
             buffer: VecDeque::new(),
             pending_interactive_replay: PendingInteractiveReplayState::default(),
             active_turn_id: None,
@@ -91,7 +91,11 @@ impl ThreadEventStore {
         store
     }
 
-    pub(super) fn set_session(&mut self, session: ThreadSessionState, turns: Vec<Turn>) {
+    pub(super) fn set_session(
+        &mut self,
+        session: ThreadSessionState,
+        turns: impl Into<Arc<[Turn]>>,
+    ) {
         self.session = Some(session);
         self.set_turns(turns);
     }
@@ -100,7 +104,8 @@ impl ThreadEventStore {
         self.buffer.retain(Self::event_survives_session_refresh);
     }
 
-    pub(super) fn set_turns(&mut self, turns: Vec<Turn>) {
+    pub(super) fn set_turns(&mut self, turns: impl Into<Arc<[Turn]>>) {
+        let turns = turns.into();
         self.active_turn_id = turns
             .iter()
             .rev()

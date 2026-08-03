@@ -1,3 +1,4 @@
+use super::replay::ThreadReplay;
 use super::*;
 use crate::app_event::HistoryLookupResponse;
 use codex_app_server_protocol::NetworkAccess;
@@ -121,6 +122,79 @@ async fn replayed_failed_turns_preserve_overload_warnings_between_retries() {
         "replayed_failed_turns_preserve_overload_warnings_between_retries",
         rendered
     );
+}
+
+#[tokio::test]
+async fn initial_message_replay_preserves_queued_input_across_interrupted_turn() {
+    let (mut chat, _rx, _ops) = make_chatwidget_manual(/*model_override*/ None).await;
+    chat.queue_user_message(UserMessage::from("queued while history loads"));
+
+    chat.replay_thread_turns(
+        vec![app_server_turn(
+            "interrupted-turn",
+            AppServerTurnStatus::Interrupted,
+            /*duration_ms*/ None,
+            /*error*/ None,
+        )],
+        ReplayKind::ResumeInitialMessages,
+    );
+
+    assert_eq!(
+        chat.queued_user_message_texts(),
+        vec!["queued while history loads".to_string()]
+    );
+    assert!(chat.composer_text_with_pending().is_empty());
+    insta::assert_snapshot!(
+        "initial_message_replay_preserves_queued_input_across_interrupted_turn",
+        render_bottom_popup(&chat, /*width*/ 80)
+    );
+}
+
+#[tokio::test]
+async fn replay_slice_budget_counts_items_not_turn_boundaries() {
+    let (mut chat, mut rx, _ops) = make_chatwidget_manual(/*model_override*/ None).await;
+    let empty_turn = |turn_id: &str| {
+        app_server_turn(
+            turn_id,
+            AppServerTurnStatus::Completed,
+            /*duration_ms*/ None,
+            /*error*/ None,
+        )
+    };
+    let turns = vec![
+        empty_turn("empty-1"),
+        empty_turn("empty-2"),
+        AppServerTurn {
+            items: vec![AppServerThreadItem::UserMessage {
+                id: "user-1".to_string(),
+                client_id: None,
+                content: vec![AppServerUserInput::Text {
+                    text: "one replayed item".to_string(),
+                    text_elements: Vec::new(),
+                }],
+            }],
+            ..empty_turn("with-item")
+        },
+    ];
+    let mut replay = ThreadReplay::new(turns.into());
+
+    assert!(!chat.replay_thread_turns_step_until(
+        &mut replay,
+        ReplayKind::ResumeInitialMessages,
+        |items_replayed| items_replayed == 1,
+    ));
+    assert_eq!(
+        drain_insert_history(&mut rx)
+            .into_iter()
+            .map(|lines| lines_to_single_string(&lines))
+            .collect::<String>(),
+        "\n› one replayed item\n\n",
+    );
+    assert!(chat.replay_thread_turns_step_until(
+        &mut replay,
+        ReplayKind::ResumeInitialMessages,
+        |_items_replayed| false,
+    ));
 }
 
 #[tokio::test]

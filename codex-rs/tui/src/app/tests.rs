@@ -10,6 +10,7 @@ mod safety_buffering;
 mod session_lifecycle_requests;
 mod session_summary;
 mod startup;
+mod thread_attach;
 #[path = "tests/turn_submission.rs"]
 mod turn_submission;
 
@@ -276,27 +277,6 @@ async fn enqueue_primary_thread_session_replays_buffered_approval_after_attach()
         Vec::new(),
     )
     .await?;
-
-    let rx = app
-        .active_thread_rx
-        .as_mut()
-        .expect("primary thread receiver should be active");
-    let event = time::timeout(Duration::from_millis(50), rx.recv())
-        .await
-        .expect("timed out waiting for buffered approval event")
-        .expect("channel closed unexpectedly");
-
-    assert!(matches!(
-        &event,
-        ThreadBufferedEvent::Request(request)
-            if matches!(
-                request.as_ref(),
-                ServerRequest::CommandExecutionRequestApproval { params, .. }
-                    if params.turn_id == "turn-1"
-            )
-    ));
-
-    app.handle_thread_event_now(event);
     app.chat_widget
         .handle_key_event(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE));
 
@@ -803,7 +783,7 @@ async fn replayed_turn_complete_submits_restored_queued_follow_up() {
     app.replay_thread_snapshot(
         ThreadEventSnapshot {
             session: None,
-            turns: Vec::new(),
+            turns: Vec::new().into(),
             events: vec![ThreadBufferedEvent::Notification(Box::new(
                 turn_completed_notification(thread_id, "turn-1", TurnStatus::Completed),
             ))],
@@ -856,7 +836,7 @@ async fn replay_only_thread_keeps_restored_queue_visible() {
     app.replay_thread_snapshot(
         ThreadEventSnapshot {
             session: None,
-            turns: Vec::new(),
+            turns: Vec::new().into(),
             events: vec![ThreadBufferedEvent::Notification(Box::new(
                 turn_completed_notification(thread_id, "turn-1", TurnStatus::Completed),
             ))],
@@ -907,7 +887,7 @@ async fn replay_thread_snapshot_keeps_queue_when_running_state_only_comes_from_s
     app.replay_thread_snapshot(
         ThreadEventSnapshot {
             session: None,
-            turns: Vec::new(),
+            turns: Vec::new().into(),
             events: vec![],
             input_state: Some(input_state),
         },
@@ -956,7 +936,7 @@ async fn replay_thread_snapshot_in_progress_turn_restores_running_queue_state() 
     app.replay_thread_snapshot(
         ThreadEventSnapshot {
             session: None,
-            turns: vec![test_turn("turn-1", TurnStatus::InProgress, Vec::new())],
+            turns: vec![test_turn("turn-1", TurnStatus::InProgress, Vec::new())].into(),
             events: Vec::new(),
             input_state: Some(input_state),
         },
@@ -985,7 +965,7 @@ async fn replay_thread_snapshot_in_progress_turn_restores_running_state_without_
     app.replay_thread_snapshot(
         ThreadEventSnapshot {
             session: None,
-            turns: vec![test_turn("turn-1", TurnStatus::InProgress, Vec::new())],
+            turns: vec![test_turn("turn-1", TurnStatus::InProgress, Vec::new())].into(),
             events: Vec::new(),
             input_state: None,
         },
@@ -1027,7 +1007,7 @@ async fn replay_thread_snapshot_does_not_submit_queue_before_replay_catches_up()
     app.replay_thread_snapshot(
         ThreadEventSnapshot {
             session: None,
-            turns: Vec::new(),
+            turns: Vec::new().into(),
             events: vec![
                 ThreadBufferedEvent::Notification(Box::new(turn_completed_notification(
                     thread_id,
@@ -1168,7 +1148,7 @@ async fn replay_thread_snapshot_restores_collaboration_mode_for_draft_submit() {
     app.replay_thread_snapshot(
         ThreadEventSnapshot {
             session: None,
-            turns: Vec::new(),
+            turns: Vec::new().into(),
             events: vec![],
             input_state: Some(input_state),
         },
@@ -1248,7 +1228,7 @@ async fn replay_thread_snapshot_restores_collaboration_mode_without_input() {
     app.replay_thread_snapshot(
         ThreadEventSnapshot {
             session: None,
-            turns: Vec::new(),
+            turns: Vec::new().into(),
             events: vec![],
             input_state: Some(input_state),
         },
@@ -1298,7 +1278,7 @@ async fn replayed_interrupted_turn_restores_queued_input_to_composer() {
     app.replay_thread_snapshot(
         ThreadEventSnapshot {
             session: None,
-            turns: Vec::new(),
+            turns: Vec::new().into(),
             events: vec![ThreadBufferedEvent::Notification(Box::new(
                 turn_completed_notification(thread_id, "turn-1", TurnStatus::Interrupted),
             ))],
@@ -2917,7 +2897,7 @@ async fn replay_snapshot_with_pending_request_suppresses_replay_notices() {
     app.replay_thread_snapshot(
         ThreadEventSnapshot {
             session: Some(test_thread_session(thread_id, test_path_buf("/tmp/main"))),
-            turns: Vec::new(),
+            turns: Vec::new().into(),
             events: vec![
                 ThreadBufferedEvent::Notification(Box::new(ServerNotification::Warning(
                     WarningNotification {
@@ -3995,7 +3975,7 @@ async fn side_thread_snapshot_hides_forked_parent_transcript() {
     let stored_session = store.session.as_ref().expect("side session");
     assert_eq!(stored_session.thread_id, side_thread_id);
     assert_eq!(stored_session.forked_from_id, None);
-    assert_eq!(store.turns, Vec::<Turn>::new());
+    assert_eq!(store.turns, Arc::<[Turn]>::default());
     assert_eq!(store.active_turn_id(), None);
 }
 
@@ -4012,7 +3992,7 @@ async fn side_thread_snapshot_does_not_refresh_from_fork_history() {
             rollout_path: None,
             ..test_thread_session(side_thread_id, test_path_buf("/tmp/side"))
         }),
-        turns: Vec::new(),
+        turns: Vec::new().into(),
         events: Vec::new(),
         input_state: None,
     };
@@ -4041,7 +4021,7 @@ async fn side_thread_snapshot_skips_session_header_preamble() {
             fork_parent_title: None,
             ..test_thread_session(side_thread_id, test_path_buf("/tmp/side"))
         }),
-        turns: Vec::new(),
+        turns: Vec::new().into(),
         events: Vec::new(),
         input_state: None,
     };
@@ -4212,7 +4192,7 @@ async fn active_side_thread_renders_live_mcp_startup_notifications() {
                 side_thread_id,
                 test_path_buf("/tmp/side"),
             )),
-            turns: Vec::new(),
+            turns: Vec::new().into(),
             events: Vec::new(),
             input_state: None,
         },
@@ -6703,7 +6683,8 @@ async fn replay_thread_snapshot_replays_turn_history_in_order() {
                     completed_at: None,
                     duration_ms: None,
                 },
-            ],
+            ]
+            .into(),
             events: Vec::new(),
             input_state: None,
         },
@@ -6773,7 +6754,7 @@ async fn replace_chat_widget_reseeds_collab_agent_metadata_for_replay() {
     app.replay_thread_snapshot(
         ThreadEventSnapshot {
             session: None,
-            turns: Vec::new(),
+            turns: Vec::new().into(),
             events: vec![ThreadBufferedEvent::Notification(Box::new(
                 ServerNotification::ItemStarted(
                     codex_app_server_protocol::ItemStartedNotification {
@@ -6848,7 +6829,7 @@ async fn refreshed_snapshot_session_persists_resumed_turns() {
     };
     let mut snapshot = ThreadEventSnapshot {
         session: Some(initial_session),
-        turns: Vec::new(),
+        turns: Vec::new().into(),
         events: Vec::new(),
         input_state: None,
     };
@@ -6866,7 +6847,7 @@ async fn refreshed_snapshot_session_persists_resumed_turns() {
 
     assert!(app.agent_navigation.is_parent_owned(thread_id));
     assert_eq!(snapshot.session, Some(resumed_session.clone()));
-    assert_eq!(snapshot.turns, resumed_turns);
+    assert_eq!(snapshot.turns.as_ref(), resumed_turns.as_slice());
 
     let store = app
         .thread_event_channels

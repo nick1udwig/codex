@@ -4,6 +4,43 @@
 //! live-only side effects.
 
 use super::*;
+use std::sync::Arc;
+
+/// Resumable cursor over the turns of a thread replay.
+///
+/// Replaying a long thread can render thousands of history cells, so callers that must stay
+/// responsive drive this cursor one bounded step at a time instead of replaying in one pass.
+pub(crate) struct ThreadReplay {
+    turns: Arc<[Turn]>,
+    turn_index: usize,
+    item_index: usize,
+    turn_started: bool,
+}
+
+impl ThreadReplay {
+    pub(crate) fn new(turns: Arc<[Turn]>) -> Self {
+        Self {
+            turns,
+            turn_index: 0,
+            item_index: 0,
+            turn_started: false,
+        }
+    }
+
+    fn is_complete(&self) -> bool {
+        self.turn_index == self.turns.len()
+    }
+
+    fn current_turn_is_hidden_nested_review(&self) -> bool {
+        let Some(previous_index) = self.turn_index.checked_sub(1) else {
+            return false;
+        };
+        crate::app_backtrack::is_hidden_nested_review_turn(
+            &self.turns[previous_index],
+            &self.turns[self.turn_index],
+        )
+    }
+}
 
 impl ChatWidget {
     /// Replay a subset of initial events into the UI to seed the transcript when
@@ -11,60 +48,108 @@ impl ChatWidget {
     /// is intentionally conservative: only safe-to-replay items are rendered to
     /// avoid triggering side effects. Event ids are passed as `None` to
     /// distinguish replayed events from live ones.
-    pub(crate) fn replay_thread_turns(&mut self, turns: Vec<Turn>, replay_kind: ReplayKind) {
-        let hidden_nested_review_turns = std::iter::once(/*value*/ false)
-            .chain(turns.windows(/*size*/ 2).map(|turns| {
-                crate::app_backtrack::is_hidden_nested_review_turn(&turns[0], &turns[1])
-            }))
-            .collect::<Vec<_>>();
-        for (turn, hidden_nested_review_turn) in turns.into_iter().zip(hidden_nested_review_turns) {
-            let Turn {
-                id: turn_id,
-                items_view: _,
-                items,
-                status,
-                error,
-                started_at,
-                completed_at,
-                duration_ms,
-            } = turn;
-            if matches!(status, TurnStatus::InProgress) {
-                self.turn_lifecycle.last_turn_id = Some(turn_id.clone());
-                self.last_non_retry_error = None;
-                self.on_task_started();
+    pub(crate) fn replay_thread_turns(
+        &mut self,
+        turns: impl Into<Arc<[Turn]>>,
+        replay_kind: ReplayKind,
+    ) {
+        let mut replay = ThreadReplay::new(turns.into());
+        let _ = self.replay_thread_turns_step_until(&mut replay, replay_kind, |_| false);
+    }
+
+    /// Replay until `should_yield` requests control back.
+    ///
+    /// The callback receives the number of items visited in this slice. Tests use that count for
+    /// deterministic slicing, while production uses the wall-clock deadline above. Turn boundary
+    /// transitions are folded into advancing the cursor and do not increment the item count.
+    pub(crate) fn replay_thread_turns_step_until(
+        &mut self,
+        replay: &mut ThreadReplay,
+        replay_kind: ReplayKind,
+        should_yield: impl FnMut(usize) -> bool,
+    ) -> bool {
+        let _redraw_suppression = self.suppress_redraws();
+        self.replay_thread_turns_step_until_inner(replay, replay_kind, should_yield)
+    }
+
+    fn replay_thread_turns_step_until_inner(
+        &mut self,
+        replay: &mut ThreadReplay,
+        replay_kind: ReplayKind,
+        mut should_yield: impl FnMut(usize) -> bool,
+    ) -> bool {
+        let mut items_replayed = 0;
+        loop {
+            if replay.is_complete() {
+                return true;
             }
-            for item in items {
-                if hidden_nested_review_turn && matches!(item, ThreadItem::UserMessage { .. }) {
-                    continue;
-                }
-                self.replay_thread_item(item, turn_id.clone(), replay_kind);
+            if should_yield(items_replayed) {
+                return false;
             }
-            let status = if hidden_nested_review_turn {
-                TurnStatus::Completed
-            } else {
-                status
+
+            let hidden_nested_review_turn = replay.current_turn_is_hidden_nested_review();
+            if !replay.turn_started {
+                self.start_turn_replay(&replay.turns[replay.turn_index]);
+                replay.turn_started = true;
+                continue;
+            }
+            let turn = &replay.turns[replay.turn_index];
+            let Some(item) = turn.items.get(replay.item_index).cloned() else {
+                self.finish_turn_replay(turn, hidden_nested_review_turn, replay_kind);
+                replay.turn_index += 1;
+                replay.item_index = 0;
+                replay.turn_started = false;
+                continue;
             };
-            if matches!(
-                status,
-                TurnStatus::Completed | TurnStatus::Interrupted | TurnStatus::Failed
-            ) {
-                self.handle_turn_completed_notification(
-                    TurnCompletedNotification {
-                        thread_id: self.thread_id.map(|id| id.to_string()).unwrap_or_default(),
-                        turn: Turn {
-                            id: turn_id,
-                            items_view: codex_app_server_protocol::TurnItemsView::NotLoaded,
-                            items: Vec::new(),
-                            status,
-                            error,
-                            started_at,
-                            completed_at,
-                            duration_ms,
-                        },
-                    },
-                    Some(replay_kind),
-                );
+            let turn_id = turn.id.clone();
+            replay.item_index += 1;
+            items_replayed += 1;
+            if hidden_nested_review_turn && matches!(item, ThreadItem::UserMessage { .. }) {
+                continue;
             }
+            self.replay_thread_item(item, turn_id, replay_kind);
+        }
+    }
+
+    fn start_turn_replay(&mut self, turn: &Turn) {
+        if matches!(turn.status, TurnStatus::InProgress) {
+            self.turn_lifecycle.last_turn_id = Some(turn.id.clone());
+            self.last_non_retry_error = None;
+            self.on_task_started();
+        }
+    }
+
+    fn finish_turn_replay(
+        &mut self,
+        turn: &Turn,
+        hidden_nested_review_turn: bool,
+        replay_kind: ReplayKind,
+    ) {
+        let status = if hidden_nested_review_turn {
+            TurnStatus::Completed
+        } else {
+            turn.status.clone()
+        };
+        if matches!(
+            status,
+            TurnStatus::Completed | TurnStatus::Interrupted | TurnStatus::Failed
+        ) {
+            self.handle_turn_completed_notification(
+                TurnCompletedNotification {
+                    thread_id: self.thread_id.map(|id| id.to_string()).unwrap_or_default(),
+                    turn: Turn {
+                        id: turn.id.clone(),
+                        items: Vec::new(),
+                        items_view: codex_app_server_protocol::TurnItemsView::NotLoaded,
+                        status,
+                        error: turn.error.clone(),
+                        started_at: turn.started_at,
+                        completed_at: turn.completed_at,
+                        duration_ms: turn.duration_ms,
+                    },
+                },
+                Some(replay_kind),
+            );
         }
     }
 

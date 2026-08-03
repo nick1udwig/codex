@@ -1,3 +1,4 @@
+use super::input_restore::InterruptedTurnInputHandling;
 use super::*;
 
 impl ChatWidget {
@@ -291,7 +292,23 @@ impl ChatWidget {
                 } else {
                     TurnAbortReason::Interrupted
                 };
-                self.on_interrupted_turn(reason);
+                // Initial history replay can yield to newly queued input, which historical turns
+                // must not consume. Live notifications buffered during thread attach are drained
+                // under the same submission suppression and must preserve that input too. Snapshot
+                // replay instead reconstructs an interrupted live turn.
+                match replay_kind {
+                    Some(ReplayKind::ResumeInitialMessages) => self
+                        .on_interrupted_turn_with_input_handling(
+                            reason,
+                            InterruptedTurnInputHandling::Preserve,
+                        ),
+                    None if self.suppress_initial_user_message_submit => self
+                        .on_interrupted_turn_with_input_handling(
+                            reason,
+                            InterruptedTurnInputHandling::Preserve,
+                        ),
+                    Some(ReplayKind::ThreadSnapshot) | None => self.on_interrupted_turn(reason),
+                }
             }
             TurnStatus::Failed => {
                 if let Some(error) = notification.turn.error {

@@ -326,6 +326,7 @@ use crate::status_indicator_widget::STATUS_DETAILS_DEFAULT_MAX_LINES;
 use crate::status_indicator_widget::StatusDetailsCapitalization;
 use crate::text_formatting::truncate_text;
 use crate::tui::FrameRequester;
+use crate::tui::FrameSuppression;
 mod command_lifecycle;
 mod connectors;
 mod constructor;
@@ -349,6 +350,7 @@ mod input_queue;
 use self::input_queue::InputQueueState;
 mod input_flow;
 mod input_restore;
+pub(crate) use self::input_restore::InputSubmissionSuppression;
 mod input_submission;
 mod interrupts;
 use self::interrupts::InterruptManager;
@@ -1342,8 +1344,12 @@ impl ChatWidget {
         self.bottom_pane.show_shutdown_in_progress();
     }
 
-    fn request_redraw(&mut self) {
+    pub(crate) fn request_redraw(&mut self) {
         self.frame_requester.schedule_frame();
+    }
+
+    pub(crate) fn suppress_redraws(&self) -> FrameSuppression {
+        self.frame_requester.suppress()
     }
 
     fn bump_active_cell_revision(&mut self) {
