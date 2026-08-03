@@ -256,7 +256,13 @@ pub(crate) enum AppEvent {
     /// Result of the startup thread resume that ran while the composer was already usable.
     StartupThreadResumed {
         thread_id: ThreadId,
-        result: Result<crate::app_server_session::StartupResumeOutcome, String>,
+        result: Result<Box<crate::app_server_session::AppServerStartedThread>, String>,
+    },
+
+    /// Bounded recent history loaded before the canonical startup resume completes.
+    StartupResumePreviewLoaded {
+        thread_id: ThreadId,
+        preview: crate::app_server_session::StartupResumePreview,
     },
 
     /// Apply another time-budgeted canonical startup replay slice.

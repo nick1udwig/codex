@@ -59,6 +59,17 @@ impl ChatWidget {
                 self.on_thread_settings_updated(notification);
             }
             ServerNotification::TurnStarted(notification) => {
+                if replay_kind.is_none() {
+                    if self.input_queue.preserve_queued_input_on_interrupt
+                        && self.input_queue.user_turn_pending_start
+                    {
+                        self.input_queue.preserve_queued_input_on_interrupt = false;
+                        self.input_queue.startup_queued_turn_id =
+                            Some(notification.turn.id.clone());
+                    } else {
+                        self.input_queue.startup_queued_turn_id = None;
+                    }
+                }
                 self.turn_lifecycle.last_turn_id = Some(notification.turn.id);
                 self.last_non_retry_error = None;
                 if !matches!(replay_kind, Some(ReplayKind::ResumeInitialMessages)) {
@@ -238,6 +249,28 @@ impl ChatWidget {
         notification: TurnCompletedNotification,
         replay_kind: Option<ReplayKind>,
     ) {
+        let turn_id = notification.turn.id.as_str();
+        // A submitted turn cannot complete before its ordered TurnStarted. A live completion in
+        // that window, or for a different turn after startup input begins, belongs to the earlier
+        // resume lifecycle.
+        let stale_live_completion = replay_kind.is_none()
+            && ((self.input_queue.preserve_queued_input_on_interrupt
+                && self.input_queue.user_turn_pending_start)
+                || self
+                    .input_queue
+                    .startup_queued_turn_id
+                    .as_deref()
+                    .is_some_and(|active_turn_id| active_turn_id != turn_id));
+        if stale_live_completion {
+            let _ = self.turn_lifecycle.take_budget_limited(turn_id);
+            tracing::debug!(turn_id, "ignoring stale turn completion");
+            return;
+        }
+        if replay_kind.is_none()
+            && self.input_queue.startup_queued_turn_id.as_deref() == Some(turn_id)
+        {
+            self.input_queue.startup_queued_turn_id = None;
+        }
         // User-message dedupe only suppresses the app-server echo of a prompt
         // this TUI already rendered locally. Once that turn ends, another
         // client can submit the same text and it still needs its own user cell.
@@ -302,11 +335,14 @@ impl ChatWidget {
                             reason,
                             InterruptedTurnInputHandling::Preserve,
                         ),
-                    None if self.suppress_initial_user_message_submit => self
-                        .on_interrupted_turn_with_input_handling(
+                    None if self.input_queue.preserve_queued_input_on_interrupt
+                        || self.suppress_initial_user_message_submit =>
+                    {
+                        self.on_interrupted_turn_with_input_handling(
                             reason,
                             InterruptedTurnInputHandling::Preserve,
-                        ),
+                        )
+                    }
                     Some(ReplayKind::ThreadSnapshot) | None => self.on_interrupted_turn(reason),
                 }
             }

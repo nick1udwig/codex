@@ -124,20 +124,6 @@ impl App {
         crate::resize_reflow_cap::resize_reflow_max_rows(self.config.terminal_resize_reflow)
     }
 
-    fn clear_terminal_for_resize_replay(&mut self, tui: &mut tui::Tui) -> Result<()> {
-        if tui.is_alt_screen_active() {
-            tui.terminal.clear_visible_screen()?;
-        } else {
-            tui.terminal.clear_scrollback_and_visible_screen_ansi()?;
-        }
-        let mut area = tui.terminal.viewport_area;
-        if area.y > 0 {
-            area.y = 0;
-            tui.terminal.set_viewport_area(area);
-        }
-        Ok(())
-    }
-
     /// Finish stream consolidation by repairing any resize work that happened during streaming.
     ///
     /// This is called after agent-message stream cells have either been replaced by an
@@ -178,7 +164,7 @@ impl App {
                     true
                 }
                 HistoryReplayBuffer::AppendFromTranscriptTail
-                | HistoryReplayBuffer::ReplaceVisibleTranscriptFromTranscriptTail => true,
+                | HistoryReplayBuffer::ReplaceTranscriptFromTranscriptTail(_) => true,
                 HistoryReplayBuffer::RetainAppendedLines { .. } => false,
             };
             if uses_transcript_source {
@@ -236,7 +222,9 @@ impl App {
         let Some(deadline) = self.transcript_reflow.pending_until() else {
             return;
         };
-        if Instant::now() < deadline || self.overlay.is_some() || !self.transcript_cells.is_empty()
+        if Instant::now() < deadline
+            || self.overlay.is_some()
+            || !self.displayed_transcript_cells().is_empty()
         {
             return;
         }
@@ -313,27 +301,24 @@ impl App {
     pub(super) fn reflow_transcript_now(&mut self, tui: &mut tui::Tui) -> Result<u16> {
         let terminal_width = tui.terminal.size()?.width;
         let width = self.chat_widget.history_wrap_width(terminal_width);
-        if self.transcript_cells.is_empty() {
+        let displayed_cells = self.displayed_transcript_cells();
+        if displayed_cells.is_empty() {
             // Drop any queued pre-resize/pre-consolidation inserts before rebuilding from cells.
             tui.clear_pending_history_lines();
             self.reset_history_emission_state();
             return Ok(terminal_width);
         }
 
-        let reflow_result = self.render_transcript_lines_for_reflow(width);
+        let reflow_result = self.render_history_cells_for_reflow(&displayed_cells, width);
         let reflowed_lines = reflow_result.lines;
 
         // Drop any queued pre-resize/pre-consolidation inserts before rebuilding from cells.
-        tui.clear_pending_history_lines();
-        self.clear_terminal_for_resize_replay(tui)?;
-
         self.deferred_history_lines.clear();
-        if !reflowed_lines.is_empty() {
-            tui.insert_history_hyperlink_lines_with_wrap_policy(
-                reflowed_lines,
-                self.history_line_wrap_policy(),
-            );
-        }
+        tui.queue_inline_history_replacement(
+            reflowed_lines,
+            self.history_line_wrap_policy(),
+            tui::InlineHistoryClearMode::ClearScrollback,
+        );
 
         Ok(terminal_width)
     }
@@ -353,16 +338,12 @@ impl App {
             self.render_transcript_lines_for_reflow(width).lines
         };
 
-        tui.clear_pending_history_lines();
-        self.clear_terminal_for_resize_replay(tui)?;
-
         self.deferred_history_lines.clear();
-        if !reflowed_lines.is_empty() {
-            tui.insert_history_hyperlink_lines_with_wrap_policy(
-                reflowed_lines,
-                self.history_line_wrap_policy(),
-            );
-        }
+        tui.queue_inline_history_replacement(
+            reflowed_lines,
+            self.history_line_wrap_policy(),
+            tui::InlineHistoryClearMode::ClearScrollback,
+        );
 
         Ok(())
     }
@@ -375,14 +356,26 @@ impl App {
     /// were a new top-level history item. The final row trim happens after separators are restored,
     /// so the returned rows obey the cap exactly.
     pub(super) fn render_transcript_lines_for_reflow(&mut self, width: u16) -> ReflowRenderResult {
+        let cells = self.displayed_transcript_cells();
+        self.render_history_cells_for_reflow(&cells, width)
+    }
+
+    /// Render an owned transcript view without installing its cells as canonical app history.
+    /// Startup resume uses this for its provisional preview so unrelated history events cannot be
+    /// captured or removed with the preview.
+    pub(super) fn render_history_cells_for_reflow(
+        &mut self,
+        cells: &[Arc<dyn HistoryCell>],
+        width: u16,
+    ) -> ReflowRenderResult {
         let row_cap = self.resize_reflow_max_rows();
         let mut cell_displays = VecDeque::new();
         let mut rendered_rows = 0usize;
-        let mut start = self.transcript_cells.len();
+        let mut start = cells.len();
 
         while start > 0 {
             start -= 1;
-            let cell = self.transcript_cells[start].clone();
+            let cell = cells[start].clone();
             let lines = cell
                 .display_hyperlink_lines_for_mode(width, self.chat_widget.history_render_mode());
             rendered_rows += lines.len();
@@ -402,7 +395,7 @@ impl App {
                 .is_some_and(|display| display.is_stream_continuation)
         {
             start -= 1;
-            let cell = self.transcript_cells[start].clone();
+            let cell = cells[start].clone();
             cell_displays.push_front(ReflowCellDisplay {
                 lines: cell.display_hyperlink_lines_for_mode(
                     width,

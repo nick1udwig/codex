@@ -41,6 +41,10 @@ pub(super) struct InputQueueState {
     /// When set, the next interrupt should resubmit all pending steers as one
     /// fresh user turn instead of restoring them into the composer.
     pub(super) submit_pending_steers_after_interrupt: bool,
+    /// Preserve startup-queued input until its first submitted turn starts.
+    pub(super) preserve_queued_input_on_interrupt: bool,
+    /// First live turn started from preserved startup input.
+    pub(super) startup_queued_turn_id: Option<String>,
     pub(super) suppress_queue_autosend: bool,
 }
 
@@ -57,6 +61,7 @@ impl InputQueueState {
         self.rejected_steer_history_records.clear();
         self.pending_steers.clear();
         self.submit_pending_steers_after_interrupt = false;
+        self.startup_queued_turn_id = None;
     }
 
     pub(super) fn preview(&self) -> PendingInputPreview {

@@ -4,7 +4,7 @@ use super::App;
 use crate::history_cell::HistoryCell;
 use crate::terminal_hyperlinks::HyperlinkLine;
 use crate::tui;
-use crate::tui::InlineHistoryReplacementExtent;
+use crate::tui::InlineHistoryClearMode;
 use color_eyre::eyre::Result;
 use std::collections::VecDeque;
 
@@ -14,7 +14,7 @@ pub(super) enum HistoryReplayBuffer {
         retained_lines: VecDeque<HyperlinkLine>,
     },
     AppendFromTranscriptTail,
-    ReplaceVisibleTranscriptFromTranscriptTail,
+    ReplaceTranscriptFromTranscriptTail(InlineHistoryClearMode),
 }
 
 impl Default for HistoryReplayBuffer {
@@ -32,11 +32,13 @@ impl App {
         }
     }
 
-    pub(super) fn begin_startup_history_replay_buffer(&mut self) {
-        if self.overlay.is_none() {
-            self.initial_history_replay_buffer =
-                Some(HistoryReplayBuffer::ReplaceVisibleTranscriptFromTranscriptTail);
-        }
+    pub(super) fn begin_startup_history_replay_buffer(
+        &mut self,
+        clear_mode: InlineHistoryClearMode,
+    ) {
+        self.initial_history_replay_buffer = Some(
+            HistoryReplayBuffer::ReplaceTranscriptFromTranscriptTail(clear_mode),
+        );
     }
 
     pub(super) fn begin_thread_switch_history_replay_buffer(&mut self) {
@@ -52,10 +54,14 @@ impl App {
         };
 
         match buffer {
-            HistoryReplayBuffer::ReplaceVisibleTranscriptFromTranscriptTail => {
+            HistoryReplayBuffer::ReplaceTranscriptFromTranscriptTail(clear_mode) => {
                 // Keep `transcript_cells` as source until pre-render samples the terminal's current
                 // width. Queuing rendered rows here would make a resize before the draw stale.
-                self.pending_inline_history_replacement = true;
+                self.pending_inline_history_replacement = Some(clear_mode);
+                let transcript_cells = self.transcript_cells.clone();
+                if let Some(overlay) = self.transcript_overlay_mut() {
+                    overlay.replace_cells(transcript_cells);
+                }
                 tui.frame_requester().schedule_frame();
             }
             HistoryReplayBuffer::AppendFromTranscriptTail => {
@@ -87,7 +93,7 @@ impl App {
                 matches!(
                     buffer,
                     HistoryReplayBuffer::AppendFromTranscriptTail
-                        | HistoryReplayBuffer::ReplaceVisibleTranscriptFromTranscriptTail
+                        | HistoryReplayBuffer::ReplaceTranscriptFromTranscriptTail(_)
                 )
             })
         {
@@ -134,21 +140,20 @@ impl App {
         &mut self,
         tui: &mut tui::Tui,
     ) -> Result<bool> {
-        if !self.pending_inline_history_replacement || self.overlay.is_some() {
+        let Some(clear_mode) = self.pending_inline_history_replacement else {
+            return Ok(false);
+        };
+        if self.overlay.is_some() {
             return Ok(false);
         }
 
         let terminal_width = tui.terminal.size()?.width;
         let width = self.chat_widget.history_wrap_width(terminal_width);
         let lines = self.render_transcript_lines_for_reflow(width).lines;
-        self.pending_inline_history_replacement = false;
+        self.pending_inline_history_replacement = None;
         self.transcript_reflow.clear_pending_reflow();
         self.transcript_reflow.clear_stream_flags();
-        tui.queue_inline_history_replacement(
-            lines,
-            self.history_line_wrap_policy(),
-            InlineHistoryReplacementExtent::FullTranscript,
-        );
+        tui.queue_inline_history_replacement(lines, self.history_line_wrap_policy(), clear_mode);
         Ok(true)
     }
 }

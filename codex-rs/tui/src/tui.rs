@@ -68,7 +68,7 @@ pub(crate) mod test_support;
 #[cfg(any(windows, test))]
 mod windows_console;
 
-pub(crate) use self::inline_history::InlineHistoryReplacementExtent;
+pub(crate) use self::inline_history::InlineHistoryClearMode;
 
 /// Target frame interval for UI redraw scheduling.
 pub(crate) const TARGET_FRAME_INTERVAL: Duration = frame_rate_limiter::MIN_FRAME_INTERVAL;
@@ -105,6 +105,7 @@ impl Drop for Tui {
 mod tests {
     use std::io::Write as _;
 
+    use super::Tui;
     use super::clear_for_viewport_change;
     use super::should_emit_notification;
     use crate::custom_terminal::Terminal as CustomTerminal;
@@ -196,6 +197,31 @@ mod tests {
         assert!(
             !rows.iter().skip(1).any(|row| row.contains("stale")),
             "expected stale cells inside the new viewport to be cleared, rows: {rows:?}"
+        );
+    }
+
+    #[test]
+    fn shrinking_a_bottom_aligned_viewport_keeps_the_composer_at_the_bottom() {
+        let width = 40;
+        let height = 12;
+        let backend = VT100Backend::new(width, height);
+        let mut terminal =
+            CustomTerminal::with_options_and_cursor_position(backend, Position { x: 0, y: 8 })
+                .expect("terminal");
+        terminal.set_viewport_area(Rect::new(
+            /*x*/ 0, /*y*/ 8, /*width*/ width, /*height*/ 4,
+        ));
+
+        let needs_full_repaint =
+            Tui::update_inline_viewport_for_resize_reflow(&mut terminal, /*height*/ 2)
+                .expect("resize viewport");
+
+        assert!(needs_full_repaint);
+        assert_eq!(
+            terminal.viewport_area,
+            Rect::new(
+                /*x*/ 0, /*y*/ 10, /*width*/ width, /*height*/ 2
+            )
         );
     }
 
@@ -841,10 +867,10 @@ impl Tui {
         &mut self,
         lines: Vec<HyperlinkLine>,
         wrap_policy: HistoryLineWrapPolicy,
-        extent: InlineHistoryReplacementExtent,
+        clear_mode: InlineHistoryClearMode,
     ) {
         self.inline_history
-            .queue_replacement(lines, wrap_policy, extent);
+            .queue_replacement(lines, wrap_policy, clear_mode);
     }
 
     /// Resize the inline viewport for the resize-reflow path.
@@ -852,13 +878,15 @@ impl Tui {
     /// Unlike the legacy draw path, this path does not scroll rows above the viewport when the
     /// terminal shrinks. Resize reflow owns rebuilding those rows from transcript source, so
     /// scrolling here would move the viewport once and then replay history into the wrong row.
-    fn update_inline_viewport_for_resize_reflow(
-        terminal: &mut Terminal,
+    fn update_inline_viewport_for_resize_reflow<B>(
+        terminal: &mut CustomTerminal<B>,
         height: u16,
-    ) -> Result<bool> {
+    ) -> Result<bool>
+    where
+        B: Backend<Error = io::Error> + Write,
+    {
         let size = terminal.size()?;
         let terminal_height_shrank = size.height < terminal.last_known_screen_size.height;
-        let terminal_height_grew = size.height > terminal.last_known_screen_size.height;
         let viewport_was_bottom_aligned =
             terminal.viewport_area.bottom() == terminal.last_known_screen_size.height;
         let previous_area = terminal.viewport_area;
@@ -876,7 +904,7 @@ impl Tui {
                     .scroll_region_up(0..area.top(), scroll_by)?;
             }
             area.y = size.height - area.height;
-        } else if terminal_height_grew && viewport_was_bottom_aligned {
+        } else if viewport_was_bottom_aligned {
             area.y = size.height - area.height;
         }
 
@@ -1044,7 +1072,9 @@ impl Tui {
             }
 
             let terminal = &mut self.terminal;
-            let replacement = self.inline_history.prepare_replacement(terminal)?;
+            let replacement = self
+                .inline_history
+                .prepare_replacement(terminal, self.alt_screen_active.load(Ordering::Relaxed))?;
             let needs_full_repaint =
                 Self::update_inline_viewport_for_resize_reflow(terminal, height)?;
             if let Some(replacement) = replacement {

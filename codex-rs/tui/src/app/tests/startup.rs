@@ -156,7 +156,7 @@ async fn startup_thread_started_submits_queued_startup_input() {
     let (mut app, _app_event_rx, mut op_rx) = make_test_app_with_channels().await;
     app.pending_startup_thread_start = true;
     app.chat_widget
-        .set_queue_submissions_until_session_configured(/*queue*/ true);
+        .set_queue_submissions(/*queue_submissions*/ true);
     app.chat_widget
         .apply_external_edit("queued before startup completes".to_string());
     app.chat_widget
@@ -179,6 +179,7 @@ async fn startup_thread_started_submits_queued_startup_input() {
             session: test_thread_session(thread_id, test_path_buf("/tmp/project")),
             turns: Vec::new(),
             blocks_direct_input: false,
+            history_hydration_warning: None,
         }),
     )
     .await
@@ -257,6 +258,7 @@ fn stale_startup_thread_started_removes_local_routing_state() -> Result<()> {
                     session: test_thread_session(stale_thread_id, test_path_buf("/tmp/project")),
                     turns: Vec::new(),
                     blocks_direct_input: false,
+                    history_hydration_warning: None,
                 }),
             )
             .await?;

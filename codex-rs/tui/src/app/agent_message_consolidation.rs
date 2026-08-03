@@ -18,7 +18,6 @@ use crate::app_event::ConsolidationScrollbackReflow;
 use crate::history_cell;
 use crate::history_cell::HistoryCell;
 use crate::inline_visualization::InlineVisualizationContext;
-use crate::pager_overlay::Overlay;
 use crate::tui;
 
 impl App {
@@ -36,10 +35,18 @@ impl App {
         // source-backed cell during consolidation.
         if let Some(cell) = deferred_history_cell {
             let cell: Arc<dyn HistoryCell> = cell.into();
-            if let Some(Overlay::Transcript(t)) = &mut self.overlay {
+            if let Some(t) = self.transcript_overlay_mut() {
                 t.insert_cell(cell.clone());
             }
-            self.transcript_cells.push(cell);
+            let provisional_tail = self.store_transcript_cell(cell);
+            debug_assert!(
+                !provisional_tail,
+                "agent-message consolidation must not run during a startup preview"
+            );
+            if provisional_tail {
+                self.maybe_finish_stream_reflow(tui)?;
+                return Ok(());
+            }
         }
 
         // Walk backward to find the contiguous run of streaming AgentMessageCells that
@@ -64,7 +71,7 @@ impl App {
             self.transcript_cells
                 .splice(start..end, std::iter::once(consolidated.clone()));
 
-            if let Some(Overlay::Transcript(t)) = &mut self.overlay {
+            if let Some(t) = self.transcript_overlay_mut() {
                 t.consolidate_cells(start..end, consolidated.clone());
                 tui.frame_requester().schedule_frame();
             }

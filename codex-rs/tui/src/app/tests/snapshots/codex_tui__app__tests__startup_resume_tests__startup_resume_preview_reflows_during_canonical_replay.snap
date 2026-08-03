@@ -1,0 +1,21 @@
+---
+source: tui/src/app/tests/startup_resume.rs
+expression: rendered
+---
+
+› preview prompt
+
+
+• preview-reflow-marker
+  wrap this loaded
+  preview text wrap this
+  loaded preview text
+  wrap this loaded
+  preview text wrap this
+  loaded preview text
+  wrap this loaded
+  preview text wrap this
+  loaded preview text
+  wrap this loaded
+  preview text wrap this
+  loaded preview text

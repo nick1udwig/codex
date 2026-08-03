@@ -99,9 +99,12 @@ impl ChatWidget {
         self.queue_user_message_with_options(user_message, QueuedInputAction::Plain, Vec::new());
     }
 
-    pub(crate) fn set_queue_submissions_until_session_configured(&mut self, queue: bool) {
-        self.bottom_pane
-            .set_queue_submissions(queue && !self.is_session_configured());
+    pub(crate) fn set_queue_submissions(&mut self, queue_submissions: bool) {
+        if queue_submissions {
+            self.input_queue.preserve_queued_input_on_interrupt = true;
+            self.input_queue.startup_queued_turn_id = None;
+        }
+        self.bottom_pane.set_queue_submissions(queue_submissions);
     }
 
     pub(super) fn queue_user_message_with_options(

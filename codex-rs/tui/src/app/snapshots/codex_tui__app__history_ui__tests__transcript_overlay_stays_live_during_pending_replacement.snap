@@ -1,0 +1,11 @@
+---
+source: tui/src/app/history_ui_tests.rs
+expression: rendered
+---
+/ T R A N S C R I P T / / / / / / / / / / / / / / / / / / / / /
+arrived while replacement was pending
+~
+~
+───────────────────────────────────────────────────────── 100% ─
+ ↑/↓ to scroll   pgup/pgdn to page   home/end to jump
+ q to quit   esc to edit prev

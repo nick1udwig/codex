@@ -75,7 +75,7 @@ async fn live_completion_is_drained_once_after_replay() -> Result<()> {
             Arc::clone(&turns),
             crate::app::session_lifecycle::ThreadAttachPresentation::SessionLineage,
         )
-        .await?;
+        .await;
     while app_event_rx.try_recv().is_ok() {}
 
     app.chat_widget
@@ -135,7 +135,7 @@ async fn cancelled_attach_restores_input_suppression_and_pending_events() -> Res
             Arc::default(),
             crate::app::session_lifecycle::ThreadAttachPresentation::SessionLineage,
         )
-        .await?;
+        .await;
 
     app.cancel_primary_thread_session_attach(attach);
 

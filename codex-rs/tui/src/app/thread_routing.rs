@@ -433,7 +433,7 @@ impl App {
         app_server: &mut AppServerSession,
         op: AppCommand,
     ) -> Result<()> {
-        let Some(thread_id) = self.active_thread_id.or(self.startup_resume.thread_id()) else {
+        let Some(thread_id) = self.active_thread_id else {
             self.chat_widget
                 .add_error_message("No active thread is available.".to_string());
             return Ok(());

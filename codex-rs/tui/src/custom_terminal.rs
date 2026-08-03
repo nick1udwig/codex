@@ -143,8 +143,6 @@ where
     /// Last known position of the cursor. Used to find the new area when the viewport is inlined
     /// and the terminal resized.
     pub last_known_cursor_pos: Position,
-    /// Count of visible history rows rendered above the viewport in inline mode.
-    visible_history_rows: u16,
     #[cfg(test)]
     screen_size_override: Option<Size>,
 }
@@ -223,7 +221,6 @@ where
             ),
             last_known_screen_size: screen_size,
             last_known_cursor_pos: cursor_pos,
-            visible_history_rows: 0,
             #[cfg(test)]
             screen_size_override: None,
         }
@@ -306,7 +303,6 @@ where
         self.current_buffer_mut().resize(area);
         self.previous_buffer_mut().resize(area);
         self.viewport_area = area;
-        self.visible_history_rows = self.visible_history_rows.min(area.top());
     }
 
     /// Queries the backend for size and resizes if it doesn't match the previous size.
@@ -490,6 +486,12 @@ where
 
     /// Clear the entire visible screen (not just the viewport) and force a full redraw.
     pub fn clear_visible_screen(&mut self) -> io::Result<()> {
+        self.queue_clear_visible_screen()?;
+        std::io::Write::flush(&mut self.backend)
+    }
+
+    /// Queue a visible-screen clear for an atomic replacement draw.
+    pub(crate) fn queue_clear_visible_screen(&mut self) -> io::Result<()> {
         let home = Position { x: 0, y: 0 };
         // Some terminals (notably Terminal.app) behave more reliably if we pair ED2
         // with an explicit cursor-home before/after, matching the common `clear`
@@ -497,8 +499,6 @@ where
         self.set_cursor_position(home)?;
         self.backend.clear_region(ClearType::All)?;
         self.set_cursor_position(home)?;
-        std::io::Write::flush(&mut self.backend)?;
-        self.visible_history_rows = 0;
         self.previous_buffer_mut().reset();
         Ok(())
     }
@@ -508,6 +508,12 @@ where
     /// Some terminals behave more reliably when purge + clear are emitted as a
     /// single ANSI sequence instead of separate backend commands.
     pub fn clear_scrollback_and_visible_screen_ansi(&mut self) -> io::Result<()> {
+        self.queue_clear_scrollback_and_visible_screen_ansi()?;
+        std::io::Write::flush(&mut self.backend)
+    }
+
+    /// Queue a scrollback + visible-screen clear for an atomic replacement draw.
+    pub(crate) fn queue_clear_scrollback_and_visible_screen_ansi(&mut self) -> io::Result<()> {
         if self.viewport_area.is_empty() {
             return Ok(());
         }
@@ -515,36 +521,9 @@ where
         // Reset scroll region + style state, home cursor, clear screen, purge scrollback.
         // The order matches the common shell `clear && printf '\\e[3J'` behavior.
         write!(self.backend, "\x1b[r\x1b[0m\x1b[H\x1b[2J\x1b[3J\x1b[H")?;
-        std::io::Write::flush(&mut self.backend)?;
         self.last_known_cursor_pos = Position { x: 0, y: 0 };
-        self.visible_history_rows = 0;
         self.previous_buffer_mut().reset();
         Ok(())
-    }
-
-    /// Clear Codex-owned inline history and the viewport without purging older shell scrollback.
-    pub(crate) fn clear_visible_history_and_viewport(&mut self) -> io::Result<()> {
-        if self.viewport_area.is_empty() {
-            return Ok(());
-        }
-
-        let history_top = self
-            .viewport_area
-            .top()
-            .saturating_sub(self.visible_history_rows);
-        self.clear_after_position(Position::new(/*x*/ 0, history_top))?;
-        self.visible_history_rows = 0;
-        let mut area = self.viewport_area;
-        area.y = history_top;
-        self.set_viewport_area(area);
-        Ok(())
-    }
-
-    pub(crate) fn note_history_rows_inserted(&mut self, inserted_rows: u16) {
-        self.visible_history_rows = self
-            .visible_history_rows
-            .saturating_add(inserted_rows)
-            .min(self.viewport_area.top());
     }
 
     /// Clears the inactive buffer and swaps it with the current buffer
@@ -820,46 +799,10 @@ mod tests {
     use ratatui::widgets::Widget;
     use ratatui::widgets::Wrap;
 
-    use crate::test_backend::VT100Backend;
-
     struct CaptureBackend {
         output: Vec<u8>,
         size: Size,
         cursor: Position,
-    }
-
-    #[test]
-    fn clearing_visible_history_preserves_pre_codex_terminal_rows() {
-        let width = 32;
-        let height = 8;
-        let backend = VT100Backend::new(width, height);
-        let mut terminal =
-            Terminal::with_options_and_cursor_position(backend, Position { x: 0, y: 5 })
-                .expect("terminal");
-        write!(
-            terminal.backend_mut(),
-            "\x1b[1;1Hshell output\x1b[4;1Hprovisional history\x1b[6;1Hcomposer"
-        )
-        .expect("prefill terminal");
-        terminal.set_viewport_area(Rect::new(
-            /*x*/ 0, /*y*/ 5, /*width*/ width, /*height*/ 3,
-        ));
-        terminal.note_history_rows_inserted(/*inserted_rows*/ 2);
-
-        terminal
-            .clear_visible_history_and_viewport()
-            .expect("clear Codex rows");
-
-        let screen = terminal.backend().vt100().screen().contents();
-        assert!(screen.contains("shell output"), "{screen}");
-        assert!(!screen.contains("provisional history"), "{screen}");
-        assert!(!screen.contains("composer"), "{screen}");
-        assert_eq!(
-            terminal.viewport_area,
-            Rect::new(
-                /*x*/ 0, /*y*/ 3, /*width*/ width, /*height*/ 3
-            )
-        );
     }
 
     impl CaptureBackend {

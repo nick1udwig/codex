@@ -226,8 +226,8 @@ mod safety_buffering;
 mod session_lifecycle;
 mod side;
 mod startup_prompts;
-mod thread_attach;
 mod startup_resume;
+mod thread_attach;
 mod thread_events;
 mod thread_goal_actions;
 mod thread_routing;
@@ -532,7 +532,7 @@ pub(crate) struct App {
     has_emitted_history_lines: bool,
     transcript_reflow: TranscriptReflowState,
     initial_history_replay_buffer: Option<history_replay::HistoryReplayBuffer>,
-    pending_inline_history_replacement: bool,
+    pending_inline_history_replacement: Option<tui::InlineHistoryClearMode>,
 
     pub(crate) enhanced_keys_supported: bool,
     pub(crate) keymap: RuntimeKeymap,
@@ -944,10 +944,15 @@ impl App {
                     session_telemetry: session_telemetry.clone(),
                 };
                 let mut chat_widget = ChatWidget::new_with_app_event(init);
-                chat_widget.set_queue_submissions_until_session_configured(/*queue*/ true);
+                chat_widget.set_queue_submissions(/*queue_submissions*/ true);
                 (chat_widget, None)
             }
             SessionSelection::Resume(target_session) => {
+                let Some(cancellation_rx) = startup_resume.cancellation_receiver() else {
+                    return Err(color_eyre::eyre::eyre!(
+                        "startup resume cancellation state is missing"
+                    ));
+                };
                 let model_settings = config_persistence::resume_model_settings_for_overrides(
                     &config,
                     &harness_overrides,
@@ -960,6 +965,7 @@ impl App {
                         model_settings,
                     ),
                     app_event_tx.clone(),
+                    cancellation_rx,
                 );
                 let init = crate::chatwidget::ChatWidgetInit {
                     config: config.clone(),
@@ -988,8 +994,8 @@ impl App {
                         .clone(),
                     session_telemetry: session_telemetry.clone(),
                 };
-                let mut chat_widget = ChatWidget::new_with_app_event(init);
-                chat_widget.set_queue_submissions_until_session_configured(/*queue*/ true);
+                let mut chat_widget = ChatWidget::new_for_startup_resume(init);
+                chat_widget.set_queue_submissions(/*queue_submissions*/ true);
                 (chat_widget, None)
             }
             SessionSelection::Fork(target_session) => {
@@ -1072,7 +1078,7 @@ See the Codex keymap documentation for supported actions and examples."
             has_emitted_history_lines: false,
             transcript_reflow: TranscriptReflowState::default(),
             initial_history_replay_buffer: None,
-            pending_inline_history_replacement: false,
+            pending_inline_history_replacement: None,
             commit_anim_running: Arc::new(AtomicBool::new(false)),
             status_line_invalid_items_warned: status_line_invalid_items_warned.clone(),
             terminal_title_invalid_items_warned: terminal_title_invalid_items_warned.clone(),

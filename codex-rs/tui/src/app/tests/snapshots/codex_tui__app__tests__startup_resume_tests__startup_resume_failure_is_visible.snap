@@ -1,0 +1,5 @@
+---
+source: tui/src/app/tests/startup_resume.rs
+expression: failure_transcript
+---
+■ session 123e4567-e89b-12d3-a456-426614174000 is archived. Run `codex unarchive 123e4567-e89b-12d3-a456-426614174000` to restore it

@@ -1,0 +1,12 @@
+---
+source: tui/src/app/tests/startup_resume.rs
+expression: "render_chat_widget_for_snapshot(&mut app, 80)"
+---
+
+• Queued follow-up inputs
+  ↳ continue while loading
+    ⌥ + ↑ edit last queued message
+
+› Ask Codex to do anything
+
+  gpt-5.6-sol default · /tmp/project

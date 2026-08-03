@@ -198,6 +198,7 @@ impl ChatWidget {
         if !restore_pending_input {
             self.refresh_pending_input_preview();
             self.request_redraw();
+            self.maybe_send_next_queued_input();
             return;
         }
 

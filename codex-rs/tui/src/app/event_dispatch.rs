@@ -34,14 +34,17 @@ impl App {
                     .await?;
             }
             AppEvent::StartupThreadResumed { thread_id, result } => {
-                self.handle_startup_thread_resumed(app_server, thread_id, result)
+                self.handle_startup_thread_resumed(tui, app_server, thread_id, result)
                     .await?;
+            }
+            AppEvent::StartupResumePreviewLoaded { thread_id, preview } => {
+                self.handle_startup_resume_preview_loaded(tui, thread_id, preview)?
             }
             AppEvent::AdvanceStartupResumeReplay => {
                 self.advance_startup_resume_replay();
             }
             AppEvent::FinishStartupResumeReplay => {
-                self.finish_startup_resume_replay(tui, app_server).await;
+                self.finish_startup_resume_replay(tui, app_server).await?;
             }
             AppEvent::ClearUi { name } => {
                 self.clear_terminal_ui(tui, /*redraw_header*/ false)?;
@@ -376,24 +379,14 @@ impl App {
                     self.transcript_cells
                         .splice(start..end, std::iter::once(consolidated.clone()));
 
-                    if let Some(Overlay::Transcript(t)) = &mut self.overlay {
+                    if let Some(t) = self.transcript_overlay_mut() {
                         t.consolidate_cells(start..end, consolidated.clone());
                         tui.frame_requester().schedule_frame();
                     }
 
                     self.finish_required_stream_reflow(tui)?;
                 } else {
-                    self.transcript_cells.push(consolidated.clone());
-                    if let Some(Overlay::Transcript(t)) = &mut self.overlay {
-                        t.insert_cell(consolidated.clone());
-                        tui.frame_requester().schedule_frame();
-                    }
-                    self.insert_history_cell_lines(
-                        tui,
-                        consolidated.as_ref(),
-                        self.chat_widget
-                            .history_wrap_width(tui.terminal.last_known_screen_size.width),
-                    );
+                    self.insert_shared_history_cell(tui, consolidated);
 
                     self.maybe_finish_stream_reflow(tui)?;
                 }
@@ -445,7 +438,7 @@ impl App {
                 return Ok(AppRunControl::Exit(ExitReason::Fatal(message)));
             }
             AppEvent::CodexOp(op) => {
-                if self.startup_resume.blocks(&op) {
+                if !self.startup_resume.is_idle() {
                     self.chat_widget.add_info_message(
                         "This session is still resuming; try that command again when its transcript is ready."
                             .to_string(),
@@ -2521,7 +2514,8 @@ impl App {
             ExitMode::ShutdownFirst => {
                 // Mark the thread we are explicitly shutting down for exit so
                 // its shutdown completion does not trigger agent failover.
-                self.pending_shutdown_exit_thread_id = self.current_displayed_thread_id();
+                self.pending_shutdown_exit_thread_id =
+                    self.active_thread_id.or(self.chat_widget.thread_id());
                 if self.pending_shutdown_exit_thread_id.is_some() {
                     // This is a UI escape-hatch budget, not a protocol
                     // deadline. A healthy local thread/unsubscribe round trip
@@ -2552,7 +2546,7 @@ impl App {
         &mut self,
         app_server: &mut AppServerSession,
     ) -> AppRunControl {
-        let Some(thread_id) = self.current_displayed_thread_id() else {
+        let Some(thread_id) = self.active_thread_id.or(self.chat_widget.thread_id()) else {
             self.chat_widget
                 .add_error_message("A thread must start before it can be archived.".to_string());
             return AppRunControl::Continue;
@@ -2579,7 +2573,7 @@ impl App {
         &mut self,
         app_server: &mut AppServerSession,
     ) -> AppRunControl {
-        let Some(thread_id) = self.current_displayed_thread_id() else {
+        let Some(thread_id) = self.active_thread_id.or(self.chat_widget.thread_id()) else {
             self.chat_widget
                 .add_error_message("A thread must start before it can be deleted.".to_string());
             return AppRunControl::Continue;

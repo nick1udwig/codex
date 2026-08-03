@@ -3,7 +3,11 @@ source: tui/src/app/tests/startup_resume.rs
 expression: "render_chat_widget_for_snapshot(&mut app, 80)"
 ---
 
+• Queued follow-up inputs
+  ↳ continue while loading
+  ↳ queue during canonical replay
+    ⌥ + ↑ edit last queued message
 
-› continue while loading
+› Ask Codex to do anything
 
   gpt-test default · /tmp/project

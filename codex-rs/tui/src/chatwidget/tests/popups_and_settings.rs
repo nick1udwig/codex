@@ -56,7 +56,8 @@ async fn experimental_mode_plan_is_ignored_on_startup() {
         session_telemetry,
     };
 
-    let chat = ChatWidget::new_with_app_event(init);
+    let chat = ChatWidget::new_for_startup_resume(init);
+    assert!(chat.transcript.active_cell.is_none());
     assert_eq!(chat.active_collaboration_mode_kind(), ModeKind::Default);
     assert_eq!(chat.current_model(), resolved_model);
 }

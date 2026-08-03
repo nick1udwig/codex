@@ -621,7 +621,7 @@ impl App {
 
         self.pending_startup_thread_start = false;
         self.chat_widget
-            .set_queue_submissions_until_session_configured(/*queue*/ false);
+            .set_queue_submissions(/*queue_submissions*/ false);
         match result {
             Ok(started) => {
                 if started.blocks_direct_input {

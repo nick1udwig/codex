@@ -273,7 +273,7 @@ enum PageCursor {
 }
 
 struct PickerPage {
-    rows: Vec<(Row, ThreadHistoryMode)>,
+    rows: Vec<Row>,
     next_cursor: Option<PageCursor>,
     num_scanned_files: usize,
     reached_scan_cap: bool,
@@ -656,7 +656,6 @@ struct PickerState {
     pagination: PaginationState,
     all_rows: Vec<Row>,
     filtered_rows: Vec<Row>,
-    history_modes: HashMap<ThreadId, ThreadHistoryMode>,
     seen_rows: HashSet<SeenRowKey>,
     selected: usize,
     scroll_top: usize,
@@ -775,10 +774,7 @@ async fn load_app_server_page(
         rows: response
             .data
             .into_iter()
-            .filter_map(|thread| {
-                let history_mode = thread.history_mode;
-                row_from_app_server_thread(thread).map(|row| (row, history_mode))
-            })
+            .filter_map(row_from_app_server_thread)
             .collect(),
         next_cursor: response.next_cursor.map(PageCursor::AppServer),
         num_scanned_files,
@@ -879,6 +875,7 @@ struct Row {
     path: Option<PathBuf>,
     preview: String,
     thread_id: Option<ThreadId>,
+    history_mode: ThreadHistoryMode,
     thread_name: Option<String>,
     created_at: Option<DateTime<Utc>>,
     updated_at: Option<DateTime<Utc>>,
@@ -957,7 +954,6 @@ impl PickerState {
             },
             all_rows: Vec::new(),
             filtered_rows: Vec::new(),
-            history_modes: HashMap::new(),
             seen_rows: HashSet::new(),
             selected: 0,
             scroll_top: 0,
@@ -1169,10 +1165,7 @@ impl PickerState {
                         return Ok(Some(self.action.selection(
                             path,
                             thread_id,
-                            self.history_modes
-                                .get(&thread_id)
-                                .copied()
-                                .unwrap_or(ThreadHistoryMode::Legacy),
+                            row.history_mode,
                         )));
                     }
                     self.inline_error = Some(match path {
@@ -1415,12 +1408,9 @@ impl PickerState {
             self.pagination.reached_scan_cap = true;
         }
 
-        for (row, history_mode) in page.rows {
+        for row in page.rows {
             if let Some(seen_key) = row.seen_key() {
                 if self.seen_rows.insert(seen_key) {
-                    if let Some(thread_id) = row.thread_id {
-                        self.history_modes.insert(thread_id, history_mode);
-                    }
                     self.all_rows.push(row);
                 }
             } else {
@@ -1853,6 +1843,7 @@ fn row_from_app_server_thread(thread: Thread) -> Option<Row> {
             preview.to_string()
         },
         thread_id: Some(thread_id),
+        history_mode: thread.history_mode,
         thread_name: thread.name,
         created_at: chrono::DateTime::from_timestamp(thread.created_at, 0)
             .map(|dt| dt.with_timezone(&Utc)),
@@ -3287,10 +3278,7 @@ mod tests {
         reached_scan_cap: bool,
     ) -> PickerPage {
         PickerPage {
-            rows: rows
-                .into_iter()
-                .map(|row| (row, ThreadHistoryMode::Legacy))
-                .collect(),
+            rows,
             next_cursor: next_cursor.map(|cursor| PageCursor::AppServer(cursor.to_string())),
             num_scanned_files,
             reached_scan_cap,
@@ -3311,6 +3299,7 @@ mod tests {
             path: Some(PathBuf::from(path)),
             preview: preview.to_string(),
             thread_id: None,
+            history_mode: ThreadHistoryMode::Legacy,
             thread_name: None,
             created_at: Some(timestamp),
             updated_at: Some(timestamp),
@@ -3357,6 +3346,7 @@ mod tests {
             path: Some(PathBuf::from("/tmp/a.jsonl")),
             preview: String::from("first message"),
             thread_id: None,
+            history_mode: ThreadHistoryMode::Legacy,
             thread_name: Some(String::from("My session")),
             created_at: None,
             updated_at: None,
@@ -3397,6 +3387,7 @@ mod tests {
             path: Some(PathBuf::from("/tmp/a.jsonl")),
             preview: String::from("first message"),
             thread_id: Some(thread_id),
+            history_mode: ThreadHistoryMode::Legacy,
             thread_name: Some(String::from("My session")),
             created_at: None,
             updated_at: None,
@@ -3457,6 +3448,7 @@ mod tests {
             path: Some(PathBuf::from("/tmp/a.jsonl")),
             preview: String::from("first message"),
             thread_id: Some(thread_id),
+            history_mode: ThreadHistoryMode::Legacy,
             thread_name: Some(String::from("feat(tui): add raw scrollback mode")),
             created_at: parse_timestamp_str("2026-05-02T14:31:08Z"),
             updated_at: parse_timestamp_str("2026-05-02T14:48:19Z"),
@@ -3667,6 +3659,7 @@ mod tests {
             path: None,
             preview: String::from("remote session"),
             thread_id: Some(ThreadId::new()),
+            history_mode: ThreadHistoryMode::Legacy,
             thread_name: None,
             created_at: None,
             updated_at: None,
@@ -3692,6 +3685,7 @@ mod tests {
             path: None,
             preview: String::from("remote session"),
             thread_id: Some(ThreadId::new()),
+            history_mode: ThreadHistoryMode::Legacy,
             thread_name: None,
             created_at: None,
             updated_at: None,
@@ -3723,6 +3717,7 @@ mod tests {
                 path: Some(PathBuf::from("/tmp/a.jsonl")),
                 preview: String::from("Fix resume picker timestamps"),
                 thread_id: None,
+                history_mode: ThreadHistoryMode::Legacy,
                 thread_name: None,
                 created_at: Some(now - Duration::minutes(16)),
                 updated_at: Some(now - Duration::seconds(42)),
@@ -3733,6 +3728,7 @@ mod tests {
                 path: Some(PathBuf::from("/tmp/b.jsonl")),
                 preview: String::from("Investigate lazy pagination cap"),
                 thread_id: None,
+                history_mode: ThreadHistoryMode::Legacy,
                 thread_name: None,
                 created_at: Some(now - Duration::hours(1)),
                 updated_at: Some(now - Duration::minutes(35)),
@@ -3743,6 +3739,7 @@ mod tests {
                 path: Some(PathBuf::from("/tmp/c.jsonl")),
                 preview: String::from("Explain the codebase"),
                 thread_id: None,
+                history_mode: ThreadHistoryMode::Legacy,
                 thread_name: None,
                 created_at: Some(now - Duration::hours(2)),
                 updated_at: Some(now - Duration::hours(2)),
@@ -4171,6 +4168,7 @@ mod tests {
             path: None,
             preview: String::from("preview"),
             thread_id: Some(thread_id),
+            history_mode: ThreadHistoryMode::Legacy,
             thread_name: None,
             created_at: None,
             updated_at: None,
@@ -4209,6 +4207,7 @@ mod tests {
                 path: None,
                 preview: String::from("one"),
                 thread_id: Some(ThreadId::new()),
+                history_mode: ThreadHistoryMode::Legacy,
                 thread_name: None,
                 created_at: None,
                 updated_at: None,
@@ -4219,6 +4218,7 @@ mod tests {
                 path: None,
                 preview: String::from("two"),
                 thread_id: Some(ThreadId::new()),
+                history_mode: ThreadHistoryMode::Legacy,
                 thread_name: None,
                 created_at: None,
                 updated_at: None,
@@ -4288,6 +4288,7 @@ mod tests {
                 path: None,
                 preview: String::from("Find pending threads and emails"),
                 thread_id: Some(thread_id),
+                history_mode: ThreadHistoryMode::Legacy,
                 thread_name: None,
                 created_at: None,
                 updated_at: None,
@@ -4298,6 +4299,7 @@ mod tests {
                 path: None,
                 preview: String::from("Plan raw scrollback mode"),
                 thread_id: Some(ThreadId::new()),
+                history_mode: ThreadHistoryMode::Legacy,
                 thread_name: None,
                 created_at: None,
                 updated_at: None,
@@ -4353,6 +4355,7 @@ mod tests {
             path: None,
             preview: String::from("preview"),
             thread_id: Some(thread_id),
+            history_mode: ThreadHistoryMode::Legacy,
             thread_name: None,
             created_at: None,
             updated_at: None,
@@ -4383,6 +4386,7 @@ mod tests {
             path: Some(PathBuf::from("/tmp/a.jsonl")),
             preview: String::from("preview"),
             thread_id: None,
+            history_mode: ThreadHistoryMode::Legacy,
             thread_name: None,
             created_at: None,
             updated_at: None,
@@ -4459,6 +4463,7 @@ mod tests {
             path: None,
             preview: String::from("preview"),
             thread_id: Some(thread_id),
+            history_mode: ThreadHistoryMode::Legacy,
             thread_name: None,
             created_at: None,
             updated_at: None,
@@ -4623,6 +4628,7 @@ session_picker_view = "dense"
             path: None,
             preview: String::from("preview"),
             thread_id: Some(thread_id),
+            history_mode: ThreadHistoryMode::Legacy,
             thread_name: None,
             created_at: None,
             updated_at: None,
@@ -4662,6 +4668,7 @@ session_picker_view = "dense"
             path: None,
             preview: String::from("preview"),
             thread_id: Some(thread_id),
+            history_mode: ThreadHistoryMode::Legacy,
             thread_name: None,
             created_at: None,
             updated_at: None,
@@ -4738,6 +4745,7 @@ session_picker_view = "dense"
             thread_id: Some(
                 ThreadId::from_string("019dabc1-0ef5-7431-b81c-03037f51f62c").expect("thread id"),
             ),
+            history_mode: ThreadHistoryMode::Legacy,
             thread_name: None,
             created_at: parse_timestamp_str("2026-04-28T16:30:00Z"),
             updated_at: parse_timestamp_str("2026-04-28T17:45:00Z"),
@@ -4992,6 +5000,7 @@ session_picker_view = "dense"
             path: Some(PathBuf::from("/tmp/a.jsonl")),
             preview: String::from("Investigate picker expansion"),
             thread_id: Some(thread_id),
+            history_mode: ThreadHistoryMode::Legacy,
             thread_name: None,
             created_at: parse_timestamp_str("2026-04-28T16:30:00Z"),
             updated_at: parse_timestamp_str("2026-04-28T17:45:00Z"),
@@ -5061,6 +5070,7 @@ session_picker_view = "dense"
             thread_id: Some(
                 ThreadId::from_string("019dabc1-0ef5-7431-b81c-03037f51f62c").expect("thread id"),
             ),
+            history_mode: ThreadHistoryMode::Legacy,
             thread_name: None,
             created_at: parse_timestamp_str("2026-04-28T16:30:00Z"),
             updated_at: parse_timestamp_str("2026-04-28T17:45:00Z"),
@@ -5119,6 +5129,7 @@ session_picker_view = "dense"
                 path: Some(PathBuf::from(format!("/tmp/{idx}.jsonl"))),
                 preview: format!("item-{idx}"),
                 thread_id: None,
+                history_mode: ThreadHistoryMode::Legacy,
                 thread_name: None,
                 created_at: Some(now - Duration::hours(idx)),
                 updated_at: Some(now - Duration::minutes(idx * 5)),
@@ -5171,6 +5182,7 @@ session_picker_view = "dense"
                 path: Some(PathBuf::from(format!("/tmp/{idx}.jsonl"))),
                 preview: format!("item-{idx}"),
                 thread_id: None,
+                history_mode: ThreadHistoryMode::Legacy,
                 thread_name: None,
                 created_at: Some(now - Duration::hours(idx)),
                 updated_at: Some(now - Duration::minutes(idx * 5)),
@@ -5722,6 +5734,7 @@ session_picker_view = "dense"
             path: Some(PathBuf::from("/tmp/missing.jsonl")),
             preview: String::from("missing metadata"),
             thread_id: None,
+            history_mode: ThreadHistoryMode::Legacy,
             thread_name: None,
             created_at: None,
             updated_at: None,
@@ -5761,6 +5774,7 @@ session_picker_view = "dense"
             path: None,
             preview: String::from("pathless thread"),
             thread_id: Some(thread_id),
+            history_mode: ThreadHistoryMode::Paginated,
             thread_name: None,
             created_at: None,
             updated_at: None,
@@ -5769,10 +5783,6 @@ session_picker_view = "dense"
         };
         state.all_rows = vec![row.clone()];
         state.filtered_rows = vec![row];
-        state
-            .history_modes
-            .insert(thread_id, ThreadHistoryMode::Paginated);
-
         let selection = state
             .handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
             .await

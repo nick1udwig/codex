@@ -101,6 +101,7 @@ impl FrameRequester {
     pub fn schedule_frame_in(&self, dur: Duration) {
         self.schedule_at(Instant::now() + dur);
     }
+
     /// Create a suppression scope that shares the scheduler but not suppression state.
     pub(crate) fn new_scope(&self) -> Self {
         Self {
@@ -138,7 +139,6 @@ impl FrameRequester {
             let _ = self.frame_schedule_tx.send(deadline);
         }
     }
-
 }
 
 #[cfg(test)]

@@ -1,51 +1,72 @@
 //! Event-driven startup resume from background request through canonical transcript swap.
 
+mod background;
+
+#[cfg(test)]
+pub(super) use background::run_startup_thread_resume;
+pub(super) use background::spawn_startup_thread_resume;
+
 use super::session_lifecycle::ThreadAttachPresentation;
 use super::thread_attach::PrimaryThreadSessionAttach;
 use super::*;
-use crate::app_server_session::BackgroundResumeRequest;
-use crate::app_server_session::StartupResumeOutcome;
-use crate::app_server_session::resume_thread_for_startup;
+use crate::app_server_session::StartupResumePreview;
+use crate::app_server_session::StartupResumePreviewEntry;
+use crate::history_cell::HistoryCell;
 use crate::resume_picker::SessionTarget;
+use std::sync::Arc;
+use tokio::sync::watch;
 
 pub(super) enum StartupResumeState {
     Idle,
-    Pending(PendingStartupResume),
-    Replaying(ReplayingStartupResume),
+    Active(Box<ActiveStartupResume>),
+}
+
+pub(super) struct ActiveStartupResume {
+    target: SessionTarget,
+    prompt_for_paused_goal: bool,
+    cancellation_tx: watch::Sender<bool>,
+    preview: ProvisionalPreview,
+    phase: StartupResumePhase,
+}
+
+enum StartupResumePhase {
+    Pending,
+    Replaying {
+        replay: ThreadReplay,
+        attach: StartupResumeAttach,
+    },
     ReadyToSwap(StartupResumeAttach),
 }
 
-pub(super) struct PendingStartupResume {
-    target: SessionTarget,
-    prompt_for_paused_goal: bool,
+#[derive(Default)]
+struct ProvisionalPreview {
+    cells: Vec<Arc<dyn HistoryCell>>,
+    trailing_cells: Vec<Arc<dyn HistoryCell>>,
+    painted: bool,
 }
 
-pub(super) struct ReplayingStartupResume {
-    replay: ThreadReplay,
-    resume: StartupResumeAttach,
-}
-
-pub(super) struct StartupResumeAttach {
-    target: SessionTarget,
+struct StartupResumeAttach {
     attach: PrimaryThreadSessionAttach,
     initial_user_message: Option<UserMessage>,
-    prompt_for_paused_goal: bool,
+    history_hydration_warning: Option<String>,
 }
 
 impl StartupResumeState {
     pub(super) fn pending(target: SessionTarget, prompt_for_paused_goal: bool) -> Self {
-        Self::Pending(PendingStartupResume {
+        let (cancellation_tx, _cancellation_rx) = watch::channel(false);
+        Self::Active(Box::new(ActiveStartupResume {
             target,
             prompt_for_paused_goal,
-        })
+            cancellation_tx,
+            preview: ProvisionalPreview::default(),
+            phase: StartupResumePhase::Pending,
+        }))
     }
 
     pub(super) fn thread_id(&self) -> Option<ThreadId> {
         match self {
             Self::Idle => None,
-            Self::Pending(state) => Some(state.target.thread_id),
-            Self::Replaying(state) => Some(state.resume.target.thread_id),
-            Self::ReadyToSwap(state) => Some(state.target.thread_id),
+            Self::Active(state) => Some(state.target.thread_id),
         }
     }
 
@@ -53,175 +74,288 @@ impl StartupResumeState {
         matches!(self, Self::Idle)
     }
 
-    pub(super) fn blocks(&self, op: &AppCommand) -> bool {
-        !self.is_idle() && !matches!(op, AppCommand::Interrupt)
+    pub(super) fn cancellation_receiver(&self) -> Option<watch::Receiver<bool>> {
+        match self {
+            Self::Idle => None,
+            Self::Active(state) => Some(state.cancellation_tx.subscribe()),
+        }
+    }
+
+    fn take_active(&mut self) -> Option<Box<ActiveStartupResume>> {
+        match std::mem::replace(self, Self::Idle) {
+            Self::Idle => None,
+            Self::Active(state) => Some(state),
+        }
+    }
+
+    pub(super) fn buffer_trailing_cell(&mut self, cell: Arc<dyn HistoryCell>) -> bool {
+        let Self::Active(state) = self else {
+            return false;
+        };
+        if !matches!(state.phase, StartupResumePhase::Pending) {
+            return false;
+        }
+        state.preview.trailing_cells.push(cell);
+        true
     }
 }
 
-pub(super) fn spawn_startup_thread_resume(
-    request: BackgroundResumeRequest,
-    app_event_tx: AppEventSender,
-) {
-    let thread_id = request.thread_id();
-    tokio::spawn(async move {
-        let result = resume_thread_for_startup(request)
-            .await
-            .map_err(|err| format!("{err:#}"));
-        app_event_tx.send(AppEvent::StartupThreadResumed { thread_id, result });
-    });
-}
-
 impl App {
+    pub(super) fn displayed_transcript_cells(&self) -> Vec<Arc<dyn HistoryCell>> {
+        match &self.startup_resume {
+            StartupResumeState::Idle => self.transcript_cells.clone(),
+            StartupResumeState::Active(state) => state
+                .preview
+                .cells
+                .iter()
+                .chain(&state.preview.trailing_cells)
+                .cloned()
+                .collect(),
+        }
+    }
+
+    pub(super) fn handle_startup_resume_preview_loaded(
+        &mut self,
+        tui: &mut tui::Tui,
+        thread_id: ThreadId,
+        preview: StartupResumePreview,
+    ) -> Result<()> {
+        let should_paint = matches!(
+            &self.startup_resume,
+            StartupResumeState::Active(state)
+                if state.target.thread_id == thread_id
+                    && matches!(state.phase, StartupResumePhase::Pending)
+                    && state.preview.cells.is_empty()
+                    && !state.preview.painted
+        );
+        if !should_paint {
+            return Ok(());
+        }
+
+        let cwd = self.chat_widget.config_ref().cwd.to_path_buf();
+        let cells = preview
+            .entries()
+            .iter()
+            .map(|entry| -> Arc<dyn HistoryCell> {
+                match entry {
+                    StartupResumePreviewEntry::User(message) => {
+                        Arc::new(history_cell::new_user_prompt(
+                            message.clone(),
+                            Vec::new(),
+                            Vec::new(),
+                            Vec::new(),
+                        ))
+                    }
+                    StartupResumePreviewEntry::Agent(message) => Arc::new(
+                        history_cell::AgentMarkdownCell::new_with_inline_visualizations(
+                            message.clone(),
+                            &cwd,
+                            /*inline_visualization_context*/ None,
+                        ),
+                    ),
+                }
+            })
+            .collect();
+        if let StartupResumeState::Active(state) = &mut self.startup_resume {
+            state.preview.cells = cells;
+        }
+        self.finish_startup_resume_preview(tui)
+    }
+
+    pub(super) fn finish_startup_resume_preview(&mut self, tui: &mut tui::Tui) -> Result<()> {
+        let should_paint = matches!(
+            &self.startup_resume,
+            StartupResumeState::Active(state)
+                if matches!(state.phase, StartupResumePhase::Pending)
+                    && !state.preview.cells.is_empty()
+        );
+        if !should_paint {
+            return Ok(());
+        }
+
+        let terminal_width = tui.terminal.size()?.width;
+        let width = self.chat_widget.history_wrap_width(terminal_width);
+        let visible_cells = self.displayed_transcript_cells();
+        let lines = self
+            .render_history_cells_for_reflow(&visible_cells, width)
+            .lines;
+        tui.queue_inline_history_replacement(
+            lines,
+            self.history_line_wrap_policy(),
+            tui::InlineHistoryClearMode::PreserveScrollback,
+        );
+        if let StartupResumeState::Active(state) = &mut self.startup_resume
+            && matches!(state.phase, StartupResumePhase::Pending)
+        {
+            state.preview.painted = true;
+        }
+        tui.frame_requester().schedule_frame();
+        Ok(())
+    }
+
     pub(super) async fn handle_startup_thread_resumed(
         &mut self,
+        tui: &mut tui::Tui,
         app_server: &mut AppServerSession,
         thread_id: ThreadId,
-        result: Result<StartupResumeOutcome, String>,
+        result: Result<Box<AppServerStartedThread>, String>,
     ) -> Result<()> {
-        let state = std::mem::replace(&mut self.startup_resume, StartupResumeState::Idle);
-        let StartupResumeState::Pending(pending) = state else {
-            self.startup_resume = state;
+        let Some(active) = self.startup_resume.take_active() else {
             self.discard_stale_startup_resume(app_server, thread_id, result)
                 .await;
             return Ok(());
         };
-        if pending.target.thread_id != thread_id {
-            self.startup_resume = StartupResumeState::Pending(pending);
+        let mut active = *active;
+        if active.target.thread_id != thread_id
+            || !matches!(active.phase, StartupResumePhase::Pending)
+        {
+            self.startup_resume = StartupResumeState::Active(Box::new(active));
             self.discard_stale_startup_resume(app_server, thread_id, result)
                 .await;
             return Ok(());
         }
 
         let started = match result {
-            Ok(StartupResumeOutcome::Resumed(started))
-                if started.session.thread_id == thread_id =>
-            {
-                started
-            }
-            result => {
-                let (discard_thread_id, err) = match result {
-                    Ok(StartupResumeOutcome::Resumed(started)) => (
-                        started.session.thread_id,
-                        format!(
-                            "app server resumed thread {} instead of requested thread {thread_id}",
-                            started.session.thread_id
-                        ),
-                    ),
-                    Ok(StartupResumeOutcome::FastResumeUnsupported { thread_id }) => (
-                        thread_id,
-                        format!("fast resume is unsupported for thread {thread_id}"),
-                    ),
-                    Err(err) => (thread_id, err),
-                };
-                self.discard_resumed_thread(app_server, discard_thread_id)
+            Ok(started) if started.session.thread_id == thread_id => *started,
+            Ok(started) => {
+                let resumed_thread_id = started.session.thread_id;
+                self.discard_resumed_thread(app_server, resumed_thread_id)
                     .await;
                 let initial_user_message = self.chat_widget.take_initial_user_message();
-                self.recover_from_startup_resume_failure(
-                    app_server,
-                    pending,
+                return self.fail_startup_resume(
+                    tui,
+                    active.target,
+                    active.preview,
+                    initial_user_message,
+                    format!(
+                        "app server resumed thread {resumed_thread_id} instead of requested thread \
+                         {thread_id}"
+                    ),
+                );
+            }
+            Err(err) => {
+                self.discard_resumed_thread(app_server, thread_id).await;
+                let initial_user_message = self.chat_widget.take_initial_user_message();
+                return self.fail_startup_resume(
+                    tui,
+                    active.target,
+                    active.preview,
                     initial_user_message,
                     err,
-                )
-                .await;
-                return Ok(());
+                );
             }
         };
 
+        let replacement_clear_mode = if active.preview.painted {
+            tui::InlineHistoryClearMode::ClearScrollback
+        } else {
+            tui::InlineHistoryClearMode::PreserveScrollback
+        };
         if started.blocks_direct_input {
             self.mark_primary_thread_parent_owned(thread_id);
         }
         let initial_user_message = self.chat_widget.take_initial_user_message();
+        let history_hydration_warning = started.history_hydration_warning;
         let replay_turns: Arc<[Turn]> = started.turns.into();
-        let attach = {
-            let _redraw_suppression = self.chat_widget.suppress_redraws();
-            self.begin_primary_thread_session_attach(
+        let attach = self
+            .begin_primary_thread_session_attach(
                 started.session,
                 Arc::clone(&replay_turns),
                 ThreadAttachPresentation::SessionLineage,
             )
-            .await
-        };
-        let attach = match attach {
-            Ok(attach) => attach,
-            Err(err) => {
-                self.recover_from_startup_resume_failure(
-                    app_server,
-                    pending,
-                    initial_user_message,
-                    format!("{err:#}"),
-                )
-                .await;
-                return Ok(());
-            }
-        };
-        self.begin_startup_history_replay_buffer();
-        self.startup_resume = StartupResumeState::Replaying(ReplayingStartupResume {
+            .await;
+        self.chat_widget
+            .set_queue_submissions(/*queue_submissions*/ true);
+        self.begin_startup_history_replay_buffer(replacement_clear_mode);
+        active.phase = StartupResumePhase::Replaying {
             replay: ThreadReplay::new(replay_turns),
-            resume: StartupResumeAttach {
-                target: pending.target,
+            attach: StartupResumeAttach {
                 attach,
                 initial_user_message,
-                prompt_for_paused_goal: pending.prompt_for_paused_goal,
+                history_hydration_warning,
             },
-        });
+        };
+        self.startup_resume = StartupResumeState::Active(Box::new(active));
         self.app_event_tx.send(AppEvent::AdvanceStartupResumeReplay);
         Ok(())
     }
 
     pub(super) fn advance_startup_resume_replay(&mut self) {
-        let state = std::mem::replace(&mut self.startup_resume, StartupResumeState::Idle);
-        let StartupResumeState::Replaying(mut replaying) = state else {
-            self.startup_resume = state;
+        let Some(active) = self.startup_resume.take_active() else {
+            return;
+        };
+        let mut active = *active;
+        let StartupResumePhase::Replaying { mut replay, attach } = active.phase else {
+            self.startup_resume = StartupResumeState::Active(Box::new(active));
             return;
         };
 
         let complete = self
             .chat_widget
-            .replay_thread_turns_step(&mut replaying.replay, ReplayKind::ResumeInitialMessages);
+            .replay_thread_turns_step(&mut replay, ReplayKind::ResumeInitialMessages);
         if complete {
-            self.startup_resume = StartupResumeState::ReadyToSwap(replaying.resume);
+            active.phase = StartupResumePhase::ReadyToSwap(attach);
             self.app_event_tx.send(AppEvent::FinishStartupResumeReplay);
         } else {
-            self.startup_resume = StartupResumeState::Replaying(replaying);
+            active.phase = StartupResumePhase::Replaying { replay, attach };
             self.app_event_tx.send(AppEvent::AdvanceStartupResumeReplay);
         }
+        self.startup_resume = StartupResumeState::Active(Box::new(active));
     }
 
     pub(super) async fn finish_startup_resume_replay(
         &mut self,
         tui: &mut tui::Tui,
         app_server: &mut AppServerSession,
-    ) {
-        let state = std::mem::replace(&mut self.startup_resume, StartupResumeState::Idle);
-        let StartupResumeState::ReadyToSwap(ready) = state else {
-            self.startup_resume = state;
-            return;
+    ) -> Result<()> {
+        let Some(active) = self.startup_resume.take_active() else {
+            return Ok(());
         };
-
-        let StartupResumeAttach {
+        let ActiveStartupResume {
             target,
-            attach,
-            initial_user_message,
             prompt_for_paused_goal,
-        } = ready;
-        self.chat_widget
-            .set_initial_user_message(initial_user_message);
-        if let Err(err) = self.finish_primary_thread_session_attach(attach).await {
-            self.reset_transcript_state_after_clear();
-            let initial_user_message = self.chat_widget.take_initial_user_message();
-            self.recover_from_startup_resume_failure(
-                app_server,
-                PendingStartupResume {
+            cancellation_tx,
+            preview,
+            phase,
+        } = *active;
+        let ready = match phase {
+            StartupResumePhase::ReadyToSwap(ready) => ready,
+            phase => {
+                self.startup_resume = StartupResumeState::Active(Box::new(ActiveStartupResume {
                     target,
                     prompt_for_paused_goal,
-                },
-                initial_user_message,
-                format!("{err:#}"),
-            )
-            .await;
-            return;
+                    cancellation_tx,
+                    preview,
+                    phase,
+                }));
+                return Ok(());
+            }
+        };
+
+        self.chat_widget
+            .set_initial_user_message(ready.initial_user_message);
+        let attach_warning = self
+            .finish_primary_thread_session_attach(ready.attach)
+            .await
+            .err()
+            .map(|err| {
+                format!(
+                    "Resumed the session, but a buffered live event could not be applied: {err:#}"
+                )
+            });
+
+        for warning in [ready.history_hydration_warning, attach_warning]
+            .into_iter()
+            .flatten()
+        {
+            self.insert_history_cell(tui, Box::new(history_cell::new_warning_event(warning)));
+        }
+        if !preview.trailing_cells.is_empty() {
+            self.transcript_cells.extend(preview.trailing_cells);
         }
 
+        self.chat_widget
+            .set_queue_submissions(/*queue_submissions*/ false);
         self.finish_initial_history_replay_buffer(tui);
         self.chat_widget.maybe_send_next_queued_input();
         if prompt_for_paused_goal {
@@ -229,64 +363,77 @@ impl App {
                 .await;
         }
         tui.frame_requester().schedule_frame();
+        Ok(())
     }
 
     pub(super) fn cancel_startup_resume(&mut self) {
-        let state = std::mem::replace(&mut self.startup_resume, StartupResumeState::Idle);
-        let resume = match state {
-            StartupResumeState::Replaying(state) => Some(state.resume),
-            StartupResumeState::ReadyToSwap(state) => Some(state),
-            StartupResumeState::Idle | StartupResumeState::Pending(_) => None,
+        let Some(active) = self.startup_resume.take_active() else {
+            return;
         };
-        if let Some(resume) = resume {
-            self.cancel_primary_thread_session_attach(resume.attach);
-            self.chat_widget
-                .set_initial_user_message(resume.initial_user_message);
+        let active = *active;
+        active.cancellation_tx.send_replace(true);
+        match active.phase {
+            StartupResumePhase::Pending => {}
+            StartupResumePhase::Replaying { attach, .. }
+            | StartupResumePhase::ReadyToSwap(attach) => {
+                self.cancel_primary_thread_session_attach(attach.attach);
+                self.chat_widget
+                    .set_initial_user_message(attach.initial_user_message);
+            }
         }
         self.initial_history_replay_buffer = None;
-        self.pending_inline_history_replacement = false;
+        self.discard_startup_resume_preview(active.preview);
     }
 
-    async fn recover_from_startup_resume_failure(
+    fn fail_startup_resume(
         &mut self,
-        app_server: &AppServerSession,
-        pending: PendingStartupResume,
+        tui: &mut tui::Tui,
+        target: SessionTarget,
+        preview: ProvisionalPreview,
         initial_user_message: Option<UserMessage>,
         error: String,
-    ) {
+    ) -> Result<()> {
         self.startup_resume = StartupResumeState::Idle;
         self.initial_history_replay_buffer = None;
-        self.pending_inline_history_replacement = false;
+        self.transcript_cells
+            .extend(preview.trailing_cells.iter().cloned());
+        self.discard_startup_resume_preview(preview);
         self.pending_primary_events.clear();
         self.pending_app_server_requests.clear();
         self.chat_widget
-            .set_queue_submissions_until_session_configured(/*queue*/ true);
+            .set_queue_submissions(/*queue_submissions*/ true);
         if let Some(initial_user_message) = initial_user_message {
             self.chat_widget
                 .restore_user_message_to_composer(initial_user_message);
         }
         self.chat_widget.restore_pending_messages_to_composer();
 
-        let detail = session_start_error("resume", &pending.target, color_eyre::eyre::eyre!(error));
-        self.chat_widget.add_error_message(format!(
-            "{detail}. Starting a fresh session; your pending input remains in the composer."
-        ));
-        self.pending_startup_thread_start = true;
-        spawn_startup_thread_start(app_server, self.config.clone(), self.app_event_tx.clone());
+        let detail = session_start_error("resume", &target, color_eyre::eyre::eyre!(error));
+        self.insert_history_cell(
+            tui,
+            Box::new(history_cell::new_error_event(detail.to_string())),
+        );
         self.chat_widget.request_redraw();
+        Ok(())
+    }
+
+    fn discard_startup_resume_preview(&mut self, preview: ProvisionalPreview) {
+        if preview.painted {
+            self.pending_inline_history_replacement =
+                Some(tui::InlineHistoryClearMode::ClearScrollback);
+            self.chat_widget.request_redraw();
+        }
     }
 
     async fn discard_stale_startup_resume(
         &mut self,
         app_server: &mut AppServerSession,
         thread_id: ThreadId,
-        result: Result<StartupResumeOutcome, String>,
+        result: Result<Box<AppServerStartedThread>, String>,
     ) {
-        let resumed_thread_id = match result {
-            Ok(StartupResumeOutcome::Resumed(started)) => started.session.thread_id,
-            Ok(StartupResumeOutcome::FastResumeUnsupported { thread_id }) => thread_id,
-            Err(_) => thread_id,
-        };
+        let resumed_thread_id = result
+            .map(|started| started.session.thread_id)
+            .unwrap_or(thread_id);
         if self.primary_thread_id != Some(resumed_thread_id) {
             self.discard_resumed_thread(app_server, resumed_thread_id)
                 .await;

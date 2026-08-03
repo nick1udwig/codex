@@ -218,6 +218,53 @@ async fn empty_paginated_thread_resumes_without_cursors() -> Result<()> {
 }
 
 #[tokio::test]
+async fn pagination_failure_degrades_to_the_activation_snapshot() -> Result<()> {
+    let codex_home = tempfile::tempdir().expect("tempdir");
+    let config = build_config(&codex_home).await;
+    let thread_id = ThreadId::from_string(
+        &create_fake_paginated_rollout(
+            codex_home.path(),
+            "2025-01-05T12-00-00",
+            "2025-01-05T12:00:00Z",
+            "newest activation message",
+            Some(config.model_provider_id.as_str()),
+            /*git_info*/ None,
+        )
+        .expect("create paginated rollout"),
+    )?;
+    let app_server = crate::start_embedded_app_server_for_picker(&config).await?;
+    let request = app_server.background_resume_request(
+        config,
+        thread_id,
+        ThreadHistoryMode::Paginated,
+        ResumeModelSettings::RestoreFromThread,
+    );
+    let mut pending = request.activate_paginated().await?;
+    let mut activation_turns = pending
+        .response
+        .initial_turns_page
+        .as_ref()
+        .expect("activation page")
+        .data
+        .clone();
+    activation_turns.reverse();
+    pending.response.turns_backwards_cursor = Some("invalid startup cursor".to_string());
+    pending.response.items_backwards_cursor = None;
+
+    let started = pending.finish().await?;
+
+    assert_eq!(started.turns, activation_turns);
+    assert!(
+        started
+            .history_hydration_warning
+            .as_deref()
+            .is_some_and(|warning| warning.contains("older history could not be loaded"))
+    );
+    app_server.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn background_resume_loads_full_legacy_history() -> Result<()> {
     let codex_home = tempfile::tempdir().expect("tempdir");
     let config = build_config(&codex_home).await;
@@ -309,17 +356,8 @@ async fn background_resume_loads_paginated_turn_without_items() -> Result<()> {
     );
     let pending = request.activate_paginated().await?;
     let preview = pending.recent_turns_preview().await;
-    assert!(
-        preview
-            .iter()
-            .all(|turn| turn.items_view == TurnItemsView::Summary)
-    );
-    let started = match pending.finish().await? {
-        StartupResumeOutcome::Resumed(started) => started,
-        StartupResumeOutcome::FastResumeUnsupported { thread_id } => {
-            panic!("current server omitted bounded resume data for {thread_id}")
-        }
-    };
+    assert!(preview.is_empty());
+    let started = pending.finish().await?;
 
     assert_eq!(started.session.thread_id, thread_id);
     assert_eq!(started.turns, vec![expected_turn]);
@@ -485,20 +523,12 @@ fn bounded_preview_keeps_user_only_and_agent_only_summary_turns() {
     ]);
 
     assert_eq!(
-        bounded
-            .iter()
-            .map(|turn| turn.id.as_str())
-            .collect::<Vec<_>>(),
-        vec!["user-turn", "agent-turn"]
+        bounded.entries(),
+        &[
+            StartupResumePreviewEntry::User("user only".to_string()),
+            StartupResumePreviewEntry::Agent("agent only".to_string()),
+        ]
     );
-    assert!(matches!(
-        bounded[0].items.as_slice(),
-        [ThreadItem::UserMessage { .. }]
-    ));
-    assert!(matches!(
-        bounded[1].items.as_slice(),
-        [ThreadItem::AgentMessage { .. }]
-    ));
 }
 
 #[test]
@@ -511,13 +541,19 @@ fn bounded_preview_prioritizes_the_newest_turns_and_caps_text() {
                     id: format!("user-{index}"),
                     client_id: None,
                     content: vec![UserInput::Text {
-                        text: "u".repeat(STARTUP_RESUME_PREVIEW_MESSAGE_MAX_BYTES * 2),
+                        text: format!(
+                            "u{index}-{}",
+                            "u".repeat(STARTUP_RESUME_PREVIEW_MESSAGE_MAX_BYTES * 2)
+                        ),
                         text_elements: Vec::new(),
                     }],
                 },
                 ThreadItem::AgentMessage {
                     id: format!("agent-{index}"),
-                    text: "a".repeat(STARTUP_RESUME_PREVIEW_MESSAGE_MAX_BYTES * 2),
+                    text: format!(
+                        "a{index}-{}",
+                        "a".repeat(STARTUP_RESUME_PREVIEW_MESSAGE_MAX_BYTES * 2)
+                    ),
                     phase: None,
                     memory_citation: None,
                 },
@@ -533,20 +569,23 @@ fn bounded_preview_prioritizes_the_newest_turns_and_caps_text() {
 
     let bounded = bound_preview_turns(turns);
     let text_bytes = bounded
+        .entries()
         .iter()
-        .flat_map(|turn| &turn.items)
-        .map(|item| match item {
-            ThreadItem::UserMessage { content, .. } => match &content[0] {
-                UserInput::Text { text, .. } => text.len(),
-                other => panic!("expected text input, got {other:?}"),
-            },
-            ThreadItem::AgentMessage { text, .. } => text.len(),
-            other => panic!("unexpected preview item {other:?}"),
+        .map(|entry| match entry {
+            StartupResumePreviewEntry::User(text) | StartupResumePreviewEntry::Agent(text) => {
+                text.len()
+            }
         })
         .collect::<Vec<_>>();
 
-    assert_eq!(bounded.last().map(|turn| turn.id.as_str()), Some("turn-29"));
-    assert!(bounded.len() <= STARTUP_RESUME_PREVIEW_TURN_LIMIT as usize);
+    assert!(matches!(
+        bounded.entries().first(),
+        Some(StartupResumePreviewEntry::User(text)) if text.starts_with("u28-")
+    ));
+    assert!(matches!(
+        bounded.entries().last(),
+        Some(StartupResumePreviewEntry::Agent(text)) if text.starts_with("a29-")
+    ));
     assert!(text_bytes.len() <= STARTUP_RESUME_PREVIEW_ITEM_LIMIT);
     assert!(
         text_bytes
@@ -557,7 +596,7 @@ fn bounded_preview_prioritizes_the_newest_turns_and_caps_text() {
 }
 
 #[test]
-fn bounded_preview_truncates_on_grapheme_boundaries_and_drops_stale_ranges() {
+fn bounded_preview_truncates_on_grapheme_boundaries_and_drops_unbounded_metadata() {
     let mut remaining_bytes = 5;
     assert_eq!(
         bounded_preview_text_with_limit("a👩‍💻b".to_string(), &mut remaining_bytes, /*limit*/ 5),
@@ -570,13 +609,19 @@ fn bounded_preview_truncates_on_grapheme_boundaries_and_drops_stale_ranges() {
         items: vec![ThreadItem::UserMessage {
             id: "user".to_string(),
             client_id: Some("client".to_string()),
-            content: vec![UserInput::Text {
-                text: "x".repeat(STARTUP_RESUME_PREVIEW_MESSAGE_MAX_BYTES + 1),
-                text_elements: vec![TextElement::new(
-                    ByteRange { start: 0, end: 1 },
-                    Some("stale after truncation".to_string()),
-                )],
-            }],
+            content: vec![
+                UserInput::Text {
+                    text: "x".repeat(STARTUP_RESUME_PREVIEW_MESSAGE_MAX_BYTES + 1),
+                    text_elements: vec![TextElement::new(
+                        ByteRange { start: 0, end: 1 },
+                        Some("m".repeat(STARTUP_RESUME_PREVIEW_TOTAL_MAX_BYTES * 2)),
+                    )],
+                },
+                UserInput::Text {
+                    text: "text after the per-message cap".to_string(),
+                    text_elements: Vec::new(),
+                },
+            ],
         }],
         items_view: TurnItemsView::Full,
         status: TurnStatus::Completed,
@@ -587,17 +632,8 @@ fn bounded_preview_truncates_on_grapheme_boundaries_and_drops_stale_ranges() {
     };
 
     let bounded = bound_preview_turns(vec![turn]);
-    let [
-        ThreadItem::UserMessage {
-            client_id, content, ..
-        },
-    ] = bounded[0].items.as_slice()
-    else {
+    let [StartupResumePreviewEntry::User(text)] = bounded.entries() else {
         panic!("expected one bounded user message")
     };
-    let [UserInput::Text { text_elements, .. }] = content.as_slice() else {
-        panic!("expected one bounded text input")
-    };
-    assert_eq!(client_id, &None);
-    assert_eq!(text_elements, &Vec::new());
+    assert!(text.len() <= STARTUP_RESUME_PREVIEW_MESSAGE_MAX_BYTES);
 }

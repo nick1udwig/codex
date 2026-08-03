@@ -1,4 +1,4 @@
-//! Transactional primary-thread attachment around transcript replay.
+//! Staged primary-thread attachment around transcript replay.
 
 use super::session_lifecycle::ThreadAttachPresentation;
 use super::*;
@@ -36,7 +36,7 @@ impl App {
         let replay_turns: Arc<[Turn]> = turns.into();
         let attach = self
             .begin_primary_thread_session_attach(session, Arc::clone(&replay_turns), presentation)
-            .await?;
+            .await;
         let should_buffer_initial_replay = !replay_turns.is_empty();
         if should_buffer_initial_replay {
             self.app_event_tx
@@ -60,7 +60,7 @@ impl App {
         session: ThreadSessionState,
         turns: Arc<[Turn]>,
         presentation: ThreadAttachPresentation,
-    ) -> Result<PrimaryThreadSessionAttach> {
+    ) -> PrimaryThreadSessionAttach {
         let thread_id = session.thread_id;
         self.primary_thread_id = Some(thread_id);
         self.primary_session_configured = Some(session.clone());
@@ -88,12 +88,12 @@ impl App {
                 }
             }
         }
-        Ok(PrimaryThreadSessionAttach {
+        PrimaryThreadSessionAttach {
             thread_id,
             presentation,
             previous_input_suppression,
             pre_attach_events: std::mem::take(&mut self.pending_primary_events),
-        })
+        }
     }
 
     pub(super) async fn finish_primary_thread_session_attach(
@@ -130,17 +130,18 @@ impl App {
                 }
             };
             if let Err(err) = result {
-                store_result = Err(err);
-                break;
+                tracing::warn!(
+                    thread_id = %attach.thread_id,
+                    error = %err,
+                    "failed to apply a buffered event during thread attach"
+                );
+                if store_result.is_ok() {
+                    store_result = Err(err);
+                }
             }
         }
         self.set_thread_active(attach.thread_id, /*active*/ true)
             .await;
-        if let Err(err) = store_result {
-            self.cancel_primary_thread_session_attach(attach);
-            return Err(err);
-        }
-
         for pending_event in attach.pre_attach_events {
             self.handle_thread_event_now(pending_event);
         }
@@ -148,7 +149,7 @@ impl App {
         self.chat_widget
             .replace_input_submission_suppression(attach.previous_input_suppression);
         self.chat_widget.submit_initial_user_message_if_pending();
-        drain_result
+        store_result.and(drain_result)
     }
 
     pub(super) fn cancel_primary_thread_session_attach(

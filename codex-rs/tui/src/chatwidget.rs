@@ -1207,7 +1207,7 @@ impl ChatWidget {
     fn flush_active_cell(&mut self) {
         if let Some(active) = self.transcript.active_cell.take() {
             self.transcript.needs_final_message_separator = true;
-            self.app_event_tx.send(AppEvent::InsertHistoryCell(active));
+            self.emit_history_cell(active);
             self.request_pending_usage_output_insertion();
         }
     }
@@ -1233,6 +1233,10 @@ impl ChatWidget {
             }
             self.transcript.needs_final_message_separator = true;
         }
+        self.emit_history_cell(cell);
+    }
+
+    fn emit_history_cell(&self, cell: Box<dyn HistoryCell>) {
         self.app_event_tx.send(AppEvent::InsertHistoryCell(cell));
     }
 

@@ -8,13 +8,30 @@ use super::*;
 const DESKTOP_THREAD_OPENED_MESSAGE: &str = "Opened this session in the Desktop app.";
 
 impl App {
+    pub(super) fn transcript_overlay_mut(
+        &mut self,
+    ) -> Option<&mut crate::pager_overlay::TranscriptOverlay> {
+        match &mut self.overlay {
+            Some(Overlay::Transcript(overlay)) => Some(overlay),
+            Some(Overlay::Static(_)) | None => None,
+        }
+    }
+
     pub(super) fn insert_history_cell(&mut self, tui: &mut tui::Tui, cell: Box<dyn HistoryCell>) {
         let cell: Arc<dyn HistoryCell> = cell.into();
-        if let Some(Overlay::Transcript(t)) = &mut self.overlay {
+        self.insert_shared_history_cell(tui, cell);
+    }
+
+    pub(super) fn insert_shared_history_cell(
+        &mut self,
+        tui: &mut tui::Tui,
+        cell: Arc<dyn HistoryCell>,
+    ) {
+        self.store_transcript_cell(Arc::clone(&cell));
+        if let Some(t) = self.transcript_overlay_mut() {
             t.insert_cell(cell.clone());
             tui.frame_requester().schedule_frame();
         }
-        self.transcript_cells.push(cell.clone());
         if self.initial_history_replay_buffer.as_ref().is_some() {
             self.insert_history_cell_lines_with_initial_replay_buffer(
                 tui,
@@ -33,6 +50,15 @@ impl App {
         // A committed cell can unblock a settled /usage card that was waiting
         // behind a transient active cell or a provisional stream tail.
         self.chat_widget.request_pending_usage_output_insertion();
+    }
+
+    pub(super) fn store_transcript_cell(&mut self, cell: Arc<dyn HistoryCell>) -> bool {
+        if self.startup_resume.buffer_trailing_cell(Arc::clone(&cell)) {
+            true
+        } else {
+            self.transcript_cells.push(cell);
+            false
+        }
     }
 
     pub(super) fn pending_usage_output_insertion_blocked(&self) -> bool {
@@ -171,7 +197,7 @@ impl App {
         self.chat_widget.clear_pending_token_activity_refreshes();
         self.chat_widget.clear_pending_rate_limit_reset_hint();
         self.initial_history_replay_buffer = None;
-        self.pending_inline_history_replacement = false;
+        self.pending_inline_history_replacement = None;
         self.backtrack = BacktrackState::default();
         self.backtrack_render_pending = false;
         self.skill_load_warnings.clear();

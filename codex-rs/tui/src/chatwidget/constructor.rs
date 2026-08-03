@@ -7,6 +7,12 @@ impl ChatWidget {
         Self::new_with_op_target(common, CodexOpTarget::AppEvent)
     }
 
+    pub(crate) fn new_for_startup_resume(common: ChatWidgetInit) -> Self {
+        let mut widget = Self::new_with_app_event(common);
+        widget.transcript.active_cell = None;
+        widget
+    }
+
     pub(super) fn new_with_op_target(
         common: ChatWidgetInit,
         codex_op_target: CodexOpTarget,

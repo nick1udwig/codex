@@ -7,8 +7,8 @@ mod fs;
 mod startup_resume;
 
 pub(crate) use startup_resume::BackgroundResumeRequest;
-pub(crate) use startup_resume::StartupResumeOutcome;
-pub(crate) use startup_resume::resume_thread_for_startup;
+pub(crate) use startup_resume::StartupResumePreview;
+pub(crate) use startup_resume::StartupResumePreviewEntry;
 
 use crate::bottom_pane::FeedbackAudience;
 use crate::legacy_core::config::Config;
@@ -229,6 +229,7 @@ pub(crate) struct AppServerStartedThread {
     pub(crate) session: ThreadSessionState,
     pub(crate) turns: Vec<Turn>,
     pub(crate) blocks_direct_input: bool,
+    pub(crate) history_hydration_warning: Option<String>,
 }
 
 pub(crate) fn source_agent_path(source: &SessionSource) -> Option<String> {
@@ -1638,6 +1639,7 @@ async fn started_thread_from_start_response(
         session,
         turns: response.thread.turns,
         blocks_direct_input,
+        history_hydration_warning: None,
     })
 }
 
@@ -1655,6 +1657,7 @@ async fn started_thread_from_resume_response(
         session,
         turns: response.thread.turns,
         blocks_direct_input,
+        history_hydration_warning: None,
     })
 }
 
@@ -1672,6 +1675,7 @@ async fn started_thread_from_fork_response(
         session,
         turns: response.thread.turns,
         blocks_direct_input,
+        history_hydration_warning: None,
     })
 }
 

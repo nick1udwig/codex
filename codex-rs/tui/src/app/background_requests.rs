@@ -717,8 +717,9 @@ impl App {
         };
 
         self.transcript_cells.remove(index);
-        if let Some(Overlay::Transcript(overlay)) = &mut self.overlay {
-            overlay.replace_cells(self.transcript_cells.clone());
+        let transcript_cells = self.transcript_cells.clone();
+        if let Some(overlay) = self.transcript_overlay_mut() {
+            overlay.replace_cells(transcript_cells);
         }
     }
 }

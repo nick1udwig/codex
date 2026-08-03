@@ -5,7 +5,6 @@
 //! cursors at the resume boundary, so this module activates the thread with a bounded snapshot and
 //! pages the rest of the transcript in afterwards.
 
-#[cfg_attr(not(test), allow(dead_code))]
 mod preview;
 
 use super::AppServerSession;
@@ -43,9 +42,6 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 use std::future::Future;
 use std::path::PathBuf;
-use std::sync::Arc;
-use std::sync::atomic::AtomicUsize;
-use std::sync::atomic::Ordering;
 use uuid::Uuid;
 
 #[cfg(test)]
@@ -54,6 +50,8 @@ use preview::STARTUP_RESUME_PREVIEW_ITEM_LIMIT;
 use preview::STARTUP_RESUME_PREVIEW_MESSAGE_MAX_BYTES;
 #[cfg(test)]
 use preview::STARTUP_RESUME_PREVIEW_TOTAL_MAX_BYTES;
+pub(crate) use preview::StartupResumePreview;
+pub(crate) use preview::StartupResumePreviewEntry;
 use preview::bound_preview_turns;
 #[cfg(test)]
 use preview::bounded_preview_text_with_limit;
@@ -89,14 +87,6 @@ pub(crate) struct PaginatedBackgroundResume {
     response: ThreadResumeResponse,
 }
 
-/// Result of activating and hydrating a known-paginated startup thread.
-#[allow(clippy::large_enum_variant)]
-#[derive(Debug)]
-pub(crate) enum StartupResumeOutcome {
-    Resumed(AppServerStartedThread),
-    FastResumeUnsupported { thread_id: ThreadId },
-}
-
 impl AppServerSession {
     pub(crate) fn background_resume_request(
         &self,
@@ -128,14 +118,31 @@ impl BackgroundResumeRequest {
         self.thread_id
     }
 
-    #[allow(dead_code)]
     pub(crate) fn history_mode(&self) -> ThreadHistoryMode {
         self.history_mode
     }
 
-    #[allow(dead_code)]
-    pub(crate) fn recent_turns_preview(&self) -> impl Future<Output = Vec<Turn>> + Send + 'static {
+    pub(crate) fn recent_turns_preview(
+        &self,
+    ) -> impl Future<Output = StartupResumePreview> + Send + 'static {
         recent_turns_preview(self.request_handle.clone(), self.thread_id)
+    }
+
+    pub(crate) fn cancellation_cleanup(&self) -> impl Future<Output = Result<()>> + Send + 'static {
+        let request_handle = self.request_handle.clone();
+        let thread_id = self.thread_id;
+        async move {
+            let _: ThreadUnsubscribeResponse = request_handle
+                .request_typed(ClientRequest::ThreadUnsubscribe {
+                    request_id: startup_request_id("startup-thread-unsubscribe-after-cancellation"),
+                    params: ThreadUnsubscribeParams {
+                        thread_id: thread_id.to_string(),
+                    },
+                })
+                .await
+                .wrap_err("failed to unsubscribe cancelled startup resume")?;
+            Ok(())
+        }
     }
 
     /// Resume the thread and capture its canonical history in a single request.
@@ -199,13 +206,12 @@ impl PaginatedBackgroundResume {
     /// Finish bounded hydration, falling back when an older server accepted the new params without
     /// returning any bounded-resume fields. A current server represents a genuinely empty thread
     /// as `Some(TurnsPage { data: [] })`, so it stays on the bounded path.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) async fn finish_with_full_resume_fallback(
         self,
         fallback: BackgroundResumeRequest,
     ) -> Result<AppServerStartedThread> {
         if !self.requires_full_resume_fallback() {
-            return self.finish_started().await;
+            return self.finish().await;
         }
 
         let thread_id = self.thread_id;
@@ -231,8 +237,9 @@ impl PaginatedBackgroundResume {
             .wrap_err("full startup resume fallback failed")
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) fn recent_turns_preview(&self) -> impl Future<Output = Vec<Turn>> + Send + 'static {
+    pub(crate) fn recent_turns_preview(
+        &self,
+    ) -> impl Future<Output = StartupResumePreview> + Send + 'static {
         let initial_turns = self
             .response
             .initial_turns_page
@@ -252,15 +259,7 @@ impl PaginatedBackgroundResume {
     }
 
     /// Page in the history behind the resume boundary and build the started thread.
-    pub(crate) async fn finish(self) -> Result<StartupResumeOutcome> {
-        let thread_id = self.thread_id;
-        if self.requires_full_resume_fallback() {
-            return Ok(StartupResumeOutcome::FastResumeUnsupported { thread_id });
-        }
-        self.finish_started().await.map(StartupResumeOutcome::Resumed)
-    }
-
-    async fn finish_started(self) -> Result<AppServerStartedThread> {
+    pub(crate) async fn finish(self) -> Result<AppServerStartedThread> {
         let Self {
             request_handle,
             config,
@@ -278,39 +277,48 @@ impl PaginatedBackgroundResume {
             });
         let has_backwards_cursors =
             response.turns_backwards_cursor.is_some() || response.items_backwards_cursor.is_some();
-        let (mut turns, items) = if has_backwards_cursors {
-            hydrate_resume_history(
+        let (mut turns, items, history_hydration_warning) = if has_backwards_cursors {
+            match hydrate_resume_history(
                 &request_handle,
                 thread_id,
                 response.turns_backwards_cursor.clone(),
                 response.items_backwards_cursor.clone(),
             )
-            .await?
+            .await
+            {
+                Ok((turns, items)) => (turns, items, None),
+                Err(err) => {
+                    tracing::warn!(
+                        %thread_id,
+                        error = %err,
+                        "failed to hydrate older resumed history; using the activation snapshot"
+                    );
+                    (
+                        Vec::new(),
+                        Vec::new(),
+                        Some(format!(
+                            "Resumed the session, but older history could not be loaded: {err:#}"
+                        )),
+                    )
+                }
+            }
         } else {
-            (std::mem::take(&mut response.thread.turns), Vec::new())
+            (std::mem::take(&mut response.thread.turns), Vec::new(), None)
         };
         merge_initial_turns(&mut turns, &initial_turns);
-        if has_backwards_cursors {
+        if has_backwards_cursors && history_hydration_warning.is_none() {
             turns = reconcile_hydrated_history(thread_id, turns, items, &initial_turns);
         }
-        started_thread(
+        let mut started = started_thread(
             &request_handle,
             &config,
             thread_params_mode,
             response,
             Some(turns),
         )
-        .await
-    }
-}
-
-/// Resume a thread for TUI startup, hydrating history through the resume boundary when available.
-pub(crate) async fn resume_thread_for_startup(
-    request: BackgroundResumeRequest,
-) -> Result<StartupResumeOutcome> {
-    match request.history_mode {
-        ThreadHistoryMode::Paginated => request.activate_paginated().await?.finish().await,
-        ThreadHistoryMode::Legacy => request.send().await.map(StartupResumeOutcome::Resumed),
+        .await?;
+        started.history_hydration_warning = history_hydration_warning;
+        Ok(started)
     }
 }
 
@@ -328,26 +336,25 @@ fn merge_initial_turns(turns: &mut Vec<Turn>, initial_turns: &[Turn]) {
     }
 }
 
-#[derive(Clone)]
 struct HydrationBudget {
-    pages_fetched: Arc<AtomicUsize>,
+    pages_fetched: usize,
     max_pages: usize,
 }
 
 impl HydrationBudget {
     fn new(max_pages: usize) -> Self {
         Self {
-            pages_fetched: Arc::new(AtomicUsize::new(0)),
+            pages_fetched: 0,
             max_pages,
         }
     }
 
-    fn claim_page(&self) -> Result<()> {
-        let page_index = self.pages_fetched.fetch_add(1, Ordering::Relaxed);
-        if page_index >= self.max_pages {
+    fn claim_page(&mut self) -> Result<()> {
+        if self.pages_fetched >= self.max_pages {
             let max_pages = self.max_pages;
             bail!("resumed history pagination exceeded the {max_pages}-page safety limit");
         }
+        self.pages_fetched += 1;
         Ok(())
     }
 }
@@ -358,39 +365,46 @@ async fn hydrate_resume_history(
     turns_cursor: Option<String>,
     items_cursor: Option<String>,
 ) -> Result<(Vec<Turn>, Vec<ThreadItemEntry>)> {
-    let budget = HydrationBudget::new(RESUME_HISTORY_MAX_PAGES);
-    let turns = collect_backwards_pages(turns_cursor, budget.clone(), |cursor| async move {
-        let response: ThreadTurnsListResponse = request_handle
-            .request_typed(ClientRequest::ThreadTurnsList {
-                request_id: startup_request_id("startup-thread-turns-list"),
-                params: ThreadTurnsListParams {
-                    thread_id: thread_id.to_string(),
-                    cursor: Some(cursor),
-                    limit: Some(RESUME_HISTORY_PAGE_LIMIT),
-                    sort_direction: Some(SortDirection::Desc),
-                    items_view: Some(TurnItemsView::NotLoaded),
-                },
-            })
-            .await
-            .wrap_err("thread/turns/list failed while hydrating resumed history")?;
-        Ok((response.data, response.next_cursor))
-    });
-    let items = collect_backwards_pages(items_cursor, budget, |cursor| async move {
-        let response: ThreadItemsListResponse = request_handle
-            .request_typed(ClientRequest::ThreadItemsList {
-                request_id: startup_request_id("startup-thread-items-list"),
-                params: ThreadItemsListParams {
-                    thread_id: thread_id.to_string(),
-                    turn_id: None,
-                    cursor: Some(cursor),
-                    limit: Some(RESUME_HISTORY_PAGE_LIMIT),
-                    sort_direction: Some(SortDirection::Desc),
-                },
-            })
-            .await
-            .wrap_err("thread/items/list failed while hydrating resumed history")?;
-        Ok((response.data, response.next_cursor))
-    });
+    let turns = collect_backwards_pages(
+        turns_cursor,
+        HydrationBudget::new(RESUME_HISTORY_MAX_PAGES),
+        |cursor| async move {
+            let response: ThreadTurnsListResponse = request_handle
+                .request_typed(ClientRequest::ThreadTurnsList {
+                    request_id: startup_request_id("startup-thread-turns-list"),
+                    params: ThreadTurnsListParams {
+                        thread_id: thread_id.to_string(),
+                        cursor: Some(cursor),
+                        limit: Some(RESUME_HISTORY_PAGE_LIMIT),
+                        sort_direction: Some(SortDirection::Desc),
+                        items_view: Some(TurnItemsView::NotLoaded),
+                    },
+                })
+                .await
+                .wrap_err("thread/turns/list failed while hydrating resumed history")?;
+            Ok((response.data, response.next_cursor))
+        },
+    );
+    let items = collect_backwards_pages(
+        items_cursor,
+        HydrationBudget::new(RESUME_HISTORY_MAX_PAGES),
+        |cursor| async move {
+            let response: ThreadItemsListResponse = request_handle
+                .request_typed(ClientRequest::ThreadItemsList {
+                    request_id: startup_request_id("startup-thread-items-list"),
+                    params: ThreadItemsListParams {
+                        thread_id: thread_id.to_string(),
+                        turn_id: None,
+                        cursor: Some(cursor),
+                        limit: Some(RESUME_HISTORY_PAGE_LIMIT),
+                        sort_direction: Some(SortDirection::Desc),
+                    },
+                })
+                .await
+                .wrap_err("thread/items/list failed while hydrating resumed history")?;
+            Ok((response.data, response.next_cursor))
+        },
+    );
 
     tokio::try_join!(turns, items)
 }
@@ -432,7 +446,7 @@ fn reconcile_hydrated_history(
 /// Follow `cursor` backwards to exhaustion and return the pages in chronological order.
 async fn collect_backwards_pages<T, F, Fut>(
     cursor: Option<String>,
-    budget: HydrationBudget,
+    mut budget: HydrationBudget,
     mut fetch: F,
 ) -> Result<Vec<T>>
 where
