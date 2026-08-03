@@ -590,6 +590,7 @@ fn session_target_from_app_server_thread(
         Ok(thread_id) => Some(resume_picker::SessionTarget {
             path: thread.path,
             thread_id,
+            history_mode: thread.history_mode,
         }),
         Err(err) => {
             warn!(
@@ -2293,6 +2294,7 @@ mod tests {
             let target_session = resume_picker::SessionTarget {
                 path: Some(rollout_path),
                 thread_id,
+                history_mode: codex_app_server_protocol::ThreadHistoryMode::Legacy,
             };
             let session_selection = match action {
                 CwdPromptAction::Resume => resume_picker::SessionSelection::Resume(target_session),
@@ -2380,6 +2382,7 @@ mod tests {
             &resume_picker::SessionSelection::Resume(resume_picker::SessionTarget {
                 path: None,
                 thread_id: ThreadId::new(),
+                history_mode: codex_app_server_protocol::ThreadHistoryMode::Legacy,
             }),
             /*cwd_override*/ None,
             /*uses_remote_workspace*/ false,
@@ -2416,6 +2419,7 @@ mod tests {
             &resume_picker::SessionSelection::Resume(resume_picker::SessionTarget {
                 path: None,
                 thread_id: ThreadId::new(),
+                history_mode: codex_app_server_protocol::ThreadHistoryMode::Legacy,
             }),
             /*cwd_override*/ None,
             /*uses_remote_workspace*/ false,
@@ -2457,6 +2461,7 @@ mod tests {
         let target = crate::resume_picker::SessionTarget {
             path: None,
             thread_id,
+            history_mode: codex_app_server_protocol::ThreadHistoryMode::Legacy,
         };
 
         assert_eq!(target.display_label(), format!("thread {thread_id}"));

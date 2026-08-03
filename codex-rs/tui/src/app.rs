@@ -941,10 +941,30 @@ impl App {
                     &config,
                     &harness_overrides,
                 );
-                let resumed = app_server
-                    .resume_thread(config.clone(), target_session.thread_id, model_settings)
-                    .await
-                    .map_err(|err| session_start_error("resume", &target_session, err))?;
+                let resumed = crate::app_server_session::resume_thread_for_startup(
+                    app_server.background_resume_request(
+                        config.clone(),
+                        target_session.thread_id,
+                        target_session.history_mode,
+                        model_settings,
+                    ),
+                )
+                .await
+                .map_err(|err| session_start_error("resume", &target_session, err))?;
+                let resumed = match resumed {
+                    crate::app_server_session::StartupResumeOutcome::Resumed(resumed) => resumed,
+                    crate::app_server_session::StartupResumeOutcome::FastResumeUnsupported {
+                        thread_id,
+                    } => {
+                        return Err(session_start_error(
+                            "resume",
+                            &target_session,
+                            color_eyre::eyre::eyre!(
+                                "fast resume is unsupported for thread {thread_id}"
+                            ),
+                        ));
+                    }
+                };
                 let init = crate::chatwidget::ChatWidgetInit {
                     config: config.clone(),
                     frame_requester: tui.frame_requester(),

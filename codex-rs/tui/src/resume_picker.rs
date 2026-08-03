@@ -35,6 +35,7 @@ use crate::wrapping::adaptive_wrap_lines;
 use chrono::DateTime;
 use chrono::Utc;
 use codex_app_server_protocol::Thread;
+use codex_app_server_protocol::ThreadHistoryMode;
 use codex_app_server_protocol::ThreadItem;
 use codex_app_server_protocol::ThreadListCwdFilter;
 use codex_app_server_protocol::ThreadListParams;
@@ -83,6 +84,7 @@ const PICKER_LIST_HORIZONTAL_INSET: u16 = 4;
 pub struct SessionTarget {
     pub path: Option<PathBuf>,
     pub thread_id: ThreadId,
+    pub history_mode: ThreadHistoryMode,
 }
 
 impl SessionTarget {
@@ -129,8 +131,17 @@ impl SessionPickerAction {
         }
     }
 
-    fn selection(self, path: Option<PathBuf>, thread_id: ThreadId) -> SessionSelection {
-        let target_session = SessionTarget { path, thread_id };
+    fn selection(
+        self,
+        path: Option<PathBuf>,
+        thread_id: ThreadId,
+        history_mode: ThreadHistoryMode,
+    ) -> SessionSelection {
+        let target_session = SessionTarget {
+            path,
+            thread_id,
+            history_mode,
+        };
         match self {
             SessionPickerAction::Resume => SessionSelection::Resume(target_session),
             SessionPickerAction::Fork => SessionSelection::Fork(target_session),
@@ -262,7 +273,7 @@ enum PageCursor {
 }
 
 struct PickerPage {
-    rows: Vec<Row>,
+    rows: Vec<(Row, ThreadHistoryMode)>,
     next_cursor: Option<PageCursor>,
     num_scanned_files: usize,
     reached_scan_cap: bool,
@@ -645,6 +656,7 @@ struct PickerState {
     pagination: PaginationState,
     all_rows: Vec<Row>,
     filtered_rows: Vec<Row>,
+    history_modes: HashMap<ThreadId, ThreadHistoryMode>,
     seen_rows: HashSet<SeenRowKey>,
     selected: usize,
     scroll_top: usize,
@@ -763,7 +775,10 @@ async fn load_app_server_page(
         rows: response
             .data
             .into_iter()
-            .filter_map(row_from_app_server_thread)
+            .filter_map(|thread| {
+                let history_mode = thread.history_mode;
+                row_from_app_server_thread(thread).map(|row| (row, history_mode))
+            })
             .collect(),
         next_cursor: response.next_cursor.map(PageCursor::AppServer),
         num_scanned_files,
@@ -942,6 +957,7 @@ impl PickerState {
             },
             all_rows: Vec::new(),
             filtered_rows: Vec::new(),
+            history_modes: HashMap::new(),
             seen_rows: HashSet::new(),
             selected: 0,
             scroll_top: 0,
@@ -1150,7 +1166,14 @@ impl PickerState {
                         },
                     };
                     if let Some(thread_id) = thread_id {
-                        return Ok(Some(self.action.selection(path, thread_id)));
+                        return Ok(Some(self.action.selection(
+                            path,
+                            thread_id,
+                            self.history_modes
+                                .get(&thread_id)
+                                .copied()
+                                .unwrap_or(ThreadHistoryMode::Legacy),
+                        )));
                     }
                     self.inline_error = Some(match path {
                         Some(path) => {
@@ -1392,9 +1415,12 @@ impl PickerState {
             self.pagination.reached_scan_cap = true;
         }
 
-        for row in page.rows {
+        for (row, history_mode) in page.rows {
             if let Some(seen_key) = row.seen_key() {
                 if self.seen_rows.insert(seen_key) {
+                    if let Some(thread_id) = row.thread_id {
+                        self.history_modes.insert(thread_id, history_mode);
+                    }
                     self.all_rows.push(row);
                 }
             } else {
@@ -3261,7 +3287,10 @@ mod tests {
         reached_scan_cap: bool,
     ) -> PickerPage {
         PickerPage {
-            rows,
+            rows: rows
+                .into_iter()
+                .map(|row| (row, ThreadHistoryMode::Legacy))
+                .collect(),
             next_cursor: next_cursor.map(|cursor| PageCursor::AppServer(cursor.to_string())),
             num_scanned_files,
             reached_scan_cap,
@@ -5740,6 +5769,9 @@ session_picker_view = "dense"
         };
         state.all_rows = vec![row.clone()];
         state.filtered_rows = vec![row];
+        state
+            .history_modes
+            .insert(thread_id, ThreadHistoryMode::Paginated);
 
         let selection = state
             .handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
@@ -5750,7 +5782,11 @@ session_picker_view = "dense"
             Some(SessionSelection::Resume(SessionTarget {
                 path: None,
                 thread_id: selected_thread_id,
-            })) => assert_eq!(selected_thread_id, thread_id),
+                history_mode,
+            })) => {
+                assert_eq!(selected_thread_id, thread_id);
+                assert_eq!(history_mode, ThreadHistoryMode::Paginated);
+            }
             other => panic!("unexpected selection: {other:?}"),
         }
     }
