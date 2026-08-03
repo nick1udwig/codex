@@ -22,7 +22,7 @@ use color_eyre::eyre::Result;
 use ratatui::text::Line;
 
 use super::App;
-use super::InitialHistoryReplayBuffer;
+use super::history_replay::HistoryReplayBuffer;
 use crate::history_cell;
 use crate::history_cell::HistoryCell;
 use crate::insert_history::HistoryLineWrapPolicy;
@@ -71,7 +71,7 @@ impl App {
         self.deferred_history_lines.clear();
     }
 
-    fn display_lines_for_history_insert(
+    pub(super) fn display_lines_for_history_insert(
         &mut self,
         cell: &dyn HistoryCell,
         width: u16,
@@ -108,95 +108,6 @@ impl App {
         }
     }
 
-    /// Start retaining initial resume replay rows before they are written to scrollback.
-    ///
-    /// Resume replay can insert thousands of already-finalized history cells before the first draw.
-    /// Buffering here lets the same row cap used by resize rebuilds apply to the startup write.
-    /// Starting this buffer while an overlay owns rendering would split transcript ownership, so
-    /// overlay replay continues through the normal deferred-history path.
-    pub(super) fn begin_initial_history_replay_buffer(&mut self) {
-        if self.overlay.is_none() {
-            self.initial_history_replay_buffer = Some(Default::default());
-        }
-    }
-
-    /// Start retaining a thread-switch transcript replay without rendering each historical cell.
-    ///
-    /// Thread switches already rebuild `transcript_cells` from source. When a row cap exists, we can
-    /// defer terminal writes until the replay is complete and reuse the resize-reflow tail renderer
-    /// so only the rows the terminal would retain are formatted and inserted.
-    pub(super) fn begin_thread_switch_history_replay_buffer(&mut self) {
-        if self.resize_reflow_max_rows().is_some() && self.overlay.is_none() {
-            self.initial_history_replay_buffer = Some(InitialHistoryReplayBuffer {
-                retained_lines: VecDeque::new(),
-                render_from_transcript_tail: true,
-            });
-        }
-    }
-
-    /// Flush retained initial resume replay rows into terminal scrollback.
-    ///
-    /// The buffer stores display lines, not cells, because the cap is measured in terminal rows.
-    /// This mirrors terminal scrollback behavior and avoids making startup replay cheaper or more
-    /// expensive than a later resize rebuild of the same transcript.
-    pub(super) fn finish_initial_history_replay_buffer(&mut self, tui: &mut tui::Tui) {
-        let Some(buffer) = self.initial_history_replay_buffer.take() else {
-            return;
-        };
-
-        if buffer.render_from_transcript_tail || self.overlay.is_some() {
-            // Reflow clears any pre-replay or partially emitted history and applies the reserved
-            // history width. It also waits for an active overlay to close before rebuilding.
-            self.schedule_immediate_resize_reflow(tui);
-            return;
-        }
-
-        if buffer.retained_lines.is_empty() {
-            return;
-        }
-
-        let retained_lines = buffer.retained_lines.into_iter().collect::<Vec<_>>();
-        tui.insert_history_hyperlink_lines_with_wrap_policy(
-            retained_lines,
-            self.history_line_wrap_policy(),
-        );
-    }
-
-    pub(super) fn insert_history_cell_lines_with_initial_replay_buffer(
-        &mut self,
-        tui: &mut tui::Tui,
-        cell: &dyn HistoryCell,
-        width: u16,
-    ) {
-        if self
-            .initial_history_replay_buffer
-            .as_ref()
-            .is_some_and(|buffer| buffer.render_from_transcript_tail)
-        {
-            return;
-        }
-
-        let display = self.display_lines_for_history_insert(cell, width);
-
-        if display.is_empty() {
-            return;
-        }
-
-        let max_rows = self.resize_reflow_max_rows();
-        if let Some(buffer) = &mut self.initial_history_replay_buffer {
-            if let Some(max_rows) = max_rows {
-                Self::buffer_initial_history_replay_display_lines(buffer, display, max_rows);
-            } else if self.overlay.is_some() {
-                self.deferred_history_lines.extend(display);
-            } else {
-                tui.insert_history_hyperlink_lines_with_wrap_policy(
-                    display,
-                    self.history_line_wrap_policy(),
-                );
-            }
-        }
-    }
-
     pub(crate) fn history_line_wrap_policy(&self) -> HistoryLineWrapPolicy {
         if self.chat_widget.raw_output_mode() {
             HistoryLineWrapPolicy::Terminal
@@ -205,27 +116,11 @@ impl App {
         }
     }
 
-    /// Retain only the newest rendered rows for initial resume replay.
-    ///
-    /// The oldest rows are dropped first because terminal scrollback caps preserve the tail of the
-    /// transcript. Keeping this policy local to display lines is important: trimming source cells
-    /// here would make copy, transcript overlay, and future replay paths disagree about history.
-    pub(super) fn buffer_initial_history_replay_display_lines(
-        buffer: &mut InitialHistoryReplayBuffer,
-        display: Vec<HyperlinkLine>,
-        max_rows: usize,
-    ) {
-        buffer.retained_lines.extend(display);
-        while buffer.retained_lines.len() > max_rows {
-            buffer.retained_lines.pop_front();
-        }
-    }
-
     fn schedule_resize_reflow(&mut self, target_width: Option<u16>) -> bool {
         self.transcript_reflow.schedule_debounced(target_width)
     }
 
-    fn resize_reflow_max_rows(&self) -> Option<usize> {
+    pub(super) fn resize_reflow_max_rows(&self) -> Option<usize> {
         crate::resize_reflow_cap::resize_reflow_max_rows(self.config.terminal_resize_reflow)
     }
 
@@ -260,7 +155,7 @@ impl App {
         Ok(())
     }
 
-    fn schedule_immediate_resize_reflow(&mut self, tui: &mut tui::Tui) {
+    pub(super) fn schedule_immediate_resize_reflow(&mut self, tui: &mut tui::Tui) {
         self.transcript_reflow.schedule_immediate();
         tui.frame_requester().schedule_frame();
     }
@@ -275,13 +170,21 @@ impl App {
         // consolidated directly into `transcript_cells`, so any retained rows no longer describe
         // the canonical transcript. Let the replay-end event render the capped transcript tail
         // once all consolidation events have been processed.
-        if self.resize_reflow_max_rows().is_some()
-            && let Some(buffer) = self.initial_history_replay_buffer.as_mut()
-        {
-            buffer.retained_lines.clear();
-            buffer.render_from_transcript_tail = true;
-            self.transcript_reflow.clear_stream_flags();
-            return Ok(());
+        let has_row_cap = self.resize_reflow_max_rows().is_some();
+        if let Some(buffer) = self.initial_history_replay_buffer.as_mut() {
+            let uses_transcript_source = match buffer {
+                HistoryReplayBuffer::RetainAppendedLines { .. } if has_row_cap => {
+                    *buffer = HistoryReplayBuffer::AppendFromTranscriptTail;
+                    true
+                }
+                HistoryReplayBuffer::AppendFromTranscriptTail
+                | HistoryReplayBuffer::ReplaceVisibleTranscriptFromTranscriptTail => true,
+                HistoryReplayBuffer::RetainAppendedLines { .. } => false,
+            };
+            if uses_transcript_source {
+                self.transcript_reflow.clear_stream_flags();
+                return Ok(());
+            }
         }
 
         self.schedule_immediate_resize_reflow(tui);
@@ -355,7 +258,9 @@ impl App {
             // rebuild from transcript cells.
             tui.clear_pending_history_lines();
         }
-        self.maybe_run_resize_reflow(tui)?;
+        if !self.queue_pending_inline_history_replacement(tui)? {
+            self.maybe_run_resize_reflow(tui)?;
+        }
         Ok(())
     }
 

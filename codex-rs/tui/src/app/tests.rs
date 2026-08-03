@@ -4721,6 +4721,7 @@ async fn make_test_app() -> App {
         has_emitted_history_lines: false,
         transcript_reflow: TranscriptReflowState::default(),
         initial_history_replay_buffer: None,
+        pending_inline_history_replacement: false,
         enhanced_keys_supported: false,
         keymap: crate::keymap::RuntimeKeymap::defaults(),
         commit_anim_running: Arc::new(AtomicBool::new(false)),
@@ -4790,6 +4791,7 @@ async fn make_test_app_with_channels() -> (
             has_emitted_history_lines: false,
             transcript_reflow: TranscriptReflowState::default(),
             initial_history_replay_buffer: None,
+            pending_inline_history_replacement: false,
             enhanced_keys_supported: false,
             keymap: crate::keymap::RuntimeKeymap::defaults(),
             commit_anim_running: Arc::new(AtomicBool::new(false)),
@@ -5199,9 +5201,11 @@ async fn initial_replay_buffer_keeps_recent_rows_when_row_cap_present() {
         .initial_history_replay_buffer
         .as_ref()
         .expect("initial replay buffer should remain active");
+    let history_replay::HistoryReplayBuffer::RetainAppendedLines { retained_lines } = buffer else {
+        panic!("expected retained replay rows");
+    };
     assert_eq!(
-        buffer
-            .retained_lines
+        retained_lines
             .iter()
             .map(rendered_line_text)
             .collect::<Vec<_>>(),
@@ -5242,13 +5246,10 @@ async fn required_stream_reflow_during_capped_initial_replay_uses_transcript_tai
         .initial_history_replay_buffer
         .as_ref()
         .expect("initial replay buffer should remain active");
-    assert_eq!(
-        (
-            buffer.retained_lines.len(),
-            buffer.render_from_transcript_tail
-        ),
-        (0, true),
-    );
+    assert!(matches!(
+        buffer,
+        history_replay::HistoryReplayBuffer::AppendFromTranscriptTail
+    ));
 
     let rendered = app.render_transcript_lines_for_reflow(/*width*/ 80);
     assert_snapshot!(
@@ -5374,8 +5375,10 @@ async fn thread_switch_replay_buffer_uses_transcript_tail_mode_when_row_cap_pres
         .initial_history_replay_buffer
         .as_ref()
         .expect("thread switch replay buffer should be active");
-    assert!(buffer.render_from_transcript_tail);
-    assert!(buffer.retained_lines.is_empty());
+    assert!(matches!(
+        buffer,
+        history_replay::HistoryReplayBuffer::AppendFromTranscriptTail
+    ));
 }
 
 #[tokio::test]

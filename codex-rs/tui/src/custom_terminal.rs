@@ -522,6 +522,24 @@ where
         Ok(())
     }
 
+    /// Clear Codex-owned inline history and the viewport without purging older shell scrollback.
+    pub(crate) fn clear_visible_history_and_viewport(&mut self) -> io::Result<()> {
+        if self.viewport_area.is_empty() {
+            return Ok(());
+        }
+
+        let history_top = self
+            .viewport_area
+            .top()
+            .saturating_sub(self.visible_history_rows);
+        self.clear_after_position(Position::new(/*x*/ 0, history_top))?;
+        self.visible_history_rows = 0;
+        let mut area = self.viewport_area;
+        area.y = history_top;
+        self.set_viewport_area(area);
+        Ok(())
+    }
+
     pub(crate) fn note_history_rows_inserted(&mut self, inserted_rows: u16) {
         self.visible_history_rows = self
             .visible_history_rows
@@ -802,10 +820,46 @@ mod tests {
     use ratatui::widgets::Widget;
     use ratatui::widgets::Wrap;
 
+    use crate::test_backend::VT100Backend;
+
     struct CaptureBackend {
         output: Vec<u8>,
         size: Size,
         cursor: Position,
+    }
+
+    #[test]
+    fn clearing_visible_history_preserves_pre_codex_terminal_rows() {
+        let width = 32;
+        let height = 8;
+        let backend = VT100Backend::new(width, height);
+        let mut terminal =
+            Terminal::with_options_and_cursor_position(backend, Position { x: 0, y: 5 })
+                .expect("terminal");
+        write!(
+            terminal.backend_mut(),
+            "\x1b[1;1Hshell output\x1b[4;1Hprovisional history\x1b[6;1Hcomposer"
+        )
+        .expect("prefill terminal");
+        terminal.set_viewport_area(Rect::new(
+            /*x*/ 0, /*y*/ 5, /*width*/ width, /*height*/ 3,
+        ));
+        terminal.note_history_rows_inserted(/*inserted_rows*/ 2);
+
+        terminal
+            .clear_visible_history_and_viewport()
+            .expect("clear Codex rows");
+
+        let screen = terminal.backend().vt100().screen().contents();
+        assert!(screen.contains("shell output"), "{screen}");
+        assert!(!screen.contains("provisional history"), "{screen}");
+        assert!(!screen.contains("composer"), "{screen}");
+        assert_eq!(
+            terminal.viewport_area,
+            Rect::new(
+                /*x*/ 0, /*y*/ 3, /*width*/ width, /*height*/ 3
+            )
+        );
     }
 
     impl CaptureBackend {

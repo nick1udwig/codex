@@ -133,7 +133,7 @@ impl App {
         let is_alt_screen_active = tui.is_alt_screen_active();
 
         // Drop queued history insertions so stale transcript lines cannot be flushed after /clear.
-        tui.clear_pending_history_lines();
+        tui.discard_pending_history_work();
 
         if is_alt_screen_active {
             tui.terminal.clear_visible_screen()?;
@@ -171,6 +171,7 @@ impl App {
         self.chat_widget.clear_pending_token_activity_refreshes();
         self.chat_widget.clear_pending_rate_limit_reset_hint();
         self.initial_history_replay_buffer = None;
+        self.pending_inline_history_replacement = false;
         self.backtrack = BacktrackState::default();
         self.backtrack_render_pending = false;
         self.skill_load_warnings.clear();

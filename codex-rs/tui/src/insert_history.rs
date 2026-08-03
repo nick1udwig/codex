@@ -117,49 +117,17 @@ where
     let mut should_update_area = false;
     let last_cursor_pos = terminal.last_known_cursor_pos;
 
-    // Pre-wrap lines for terminal scrollback. Three paths:
-    //
-    // - URL-only-ish lines are kept intact (no hard newlines inserted) so that
-    //   terminal emulators can match them as clickable links. The
-    //   terminal will character-wrap these lines at the viewport
-    //   boundary.
-    // - Mixed lines (URL + non-URL prose) are adaptively wrapped so
-    //   non-URL text still wraps naturally while URL tokens remain
-    //   unsplit.
-    // - Non-URL lines also flow through adaptive wrapping; behavior is
-    //   equivalent to standard wrapping when no URL is present.
     let wrap_width = area.width.max(1) as usize;
     let mut wrapped = Vec::new();
     let mut wrapped_rows = 0usize;
 
     for line in lines {
-        let line_wrapped = match wrap_policy {
-            HistoryLineWrapPolicy::Terminal => vec![line.clone()],
-            HistoryLineWrapPolicy::PreWrap
-                if line_contains_url_like(&line.line)
-                    && !line_has_mixed_url_and_non_url_tokens(&line.line) =>
-            {
-                vec![line.clone()]
-            }
-            HistoryLineWrapPolicy::PreWrap => remap_wrapped_line(
-                line,
-                adaptive_wrap_line(
-                    &line.line,
-                    RtOptions::new(wrap_width)
-                        .subsequent_indent(leading_whitespace_prefix(&line.line)),
-                )
-                .into_iter()
-                .map(|line| line_to_static(&line))
-                .collect(),
-            ),
-        };
-        wrapped_rows += line_wrapped
-            .iter()
-            .map(|wrapped_line| wrapped_line.width().max(1).div_ceil(wrap_width))
-            .sum::<usize>();
+        let line_wrapped = wrap_history_line(line, wrap_policy, wrap_width);
+        wrapped_rows = wrapped_rows
+            .saturating_add(history_lines_physical_row_count(&line_wrapped, wrap_width));
         wrapped.extend(line_wrapped);
     }
-    let wrapped_lines = wrapped_rows as u16;
+    let wrapped_lines = terminal_row_count(wrapped_rows);
     match mode {
         InsertHistoryMode::ZellijRaw => {
             // The existing viewport is immediately replaced in the same draw pass. Clear it
@@ -256,6 +224,46 @@ where
     Ok(())
 }
 
+/// Pre-wrap one history line for terminal scrollback.
+///
+/// URL-only lines stay intact so terminals can recognize and soft-wrap them. Mixed and plain lines
+/// use the same adaptive wrapping as normal history insertion.
+pub(crate) fn wrap_history_line(
+    line: &HyperlinkLine,
+    wrap_policy: HistoryLineWrapPolicy,
+    wrap_width: usize,
+) -> Vec<HyperlinkLine> {
+    match wrap_policy {
+        HistoryLineWrapPolicy::Terminal => vec![line.clone()],
+        HistoryLineWrapPolicy::PreWrap
+            if line_contains_url_like(&line.line)
+                && !line_has_mixed_url_and_non_url_tokens(&line.line) =>
+        {
+            vec![line.clone()]
+        }
+        HistoryLineWrapPolicy::PreWrap => remap_wrapped_line(
+            line,
+            adaptive_wrap_line(
+                &line.line,
+                RtOptions::new(wrap_width).subsequent_indent(leading_whitespace_prefix(&line.line)),
+            )
+            .into_iter()
+            .map(|line| line_to_static(&line))
+            .collect(),
+        ),
+    }
+}
+
+pub(crate) fn history_lines_physical_row_count(
+    lines: &[HyperlinkLine],
+    wrap_width: usize,
+) -> usize {
+    lines
+        .iter()
+        .map(|line| line.width().max(1).div_ceil(wrap_width.max(1)))
+        .sum()
+}
+
 pub(crate) fn leading_whitespace_prefix(line: &Line<'_>) -> Line<'static> {
     let mut spans = Vec::new();
     for span in &line.spans {
@@ -285,7 +293,7 @@ fn write_history_line<W: Write>(
     line: &HyperlinkLine,
     wrap_width: usize,
 ) -> io::Result<()> {
-    let physical_rows = line.width().max(1).div_ceil(wrap_width) as u16;
+    let physical_rows = terminal_row_count(line.width().max(1).div_ceil(wrap_width));
     if physical_rows > 1 {
         queue!(writer, SavePosition)?;
         for _ in 1..physical_rows {
@@ -327,6 +335,10 @@ fn write_history_line<W: Write>(
     };
     let decorated = decorate_spans(&merged_line);
     write_spans(writer, decorated.iter())
+}
+
+fn terminal_row_count(rows: usize) -> u16 {
+    u16::try_from(rows).unwrap_or(u16::MAX)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -483,6 +495,11 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn terminal_row_count_saturates_instead_of_wrapping() {
+        assert_eq!(terminal_row_count(usize::from(u16::MAX) + 1), u16::MAX);
+    }
     use crate::markdown_render::render_markdown_text;
     use crate::test_backend::VT100Backend;
     use ratatui::layout::Rect;

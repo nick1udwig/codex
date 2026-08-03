@@ -154,7 +154,7 @@ impl App {
                 return Ok(());
             }
         };
-        self.begin_initial_history_replay_buffer();
+        self.begin_startup_history_replay_buffer();
         self.startup_resume = StartupResumeState::Replaying(ReplayingStartupResume {
             replay: ThreadReplay::new(replay_turns),
             resume: StartupResumeAttach {
@@ -244,6 +244,7 @@ impl App {
                 .set_initial_user_message(resume.initial_user_message);
         }
         self.initial_history_replay_buffer = None;
+        self.pending_inline_history_replacement = false;
     }
 
     async fn recover_from_startup_resume_failure(
@@ -255,6 +256,7 @@ impl App {
     ) {
         self.startup_resume = StartupResumeState::Idle;
         self.initial_history_replay_buffer = None;
+        self.pending_inline_history_replacement = false;
         self.pending_primary_events.clear();
         self.pending_app_server_requests.clear();
         self.chat_widget

@@ -44,7 +44,6 @@ pub(crate) use self::frame_requester::FrameSuppression;
 use crate::custom_terminal;
 use crate::custom_terminal::Terminal as CustomTerminal;
 use crate::insert_history::HistoryLineWrapPolicy;
-use crate::insert_history::InsertHistoryMode;
 use crate::notifications::DesktopNotificationBackend;
 use crate::notifications::detect_backend;
 use crate::terminal_hyperlinks::HyperlinkLine;
@@ -59,6 +58,7 @@ use codex_config::types::NotificationMethod;
 mod event_stream;
 mod frame_rate_limiter;
 mod frame_requester;
+mod inline_history;
 #[cfg(unix)]
 mod job_control;
 mod keyboard_modes;
@@ -67,6 +67,8 @@ mod terminal_stderr;
 pub(crate) mod test_support;
 #[cfg(any(windows, test))]
 mod windows_console;
+
+pub(crate) use self::inline_history::InlineHistoryReplacementExtent;
 
 /// Target frame interval for UI redraw scheduling.
 pub(crate) const TARGET_FRAME_INTERVAL: Duration = frame_rate_limiter::MIN_FRAME_INTERVAL;
@@ -563,7 +565,7 @@ pub struct Tui {
     draw_tx: broadcast::Sender<()>,
     event_broker: Arc<EventBroker>,
     pub(crate) terminal: Terminal,
-    pending_history_lines: Vec<PendingHistoryLines>,
+    inline_history: inline_history::InlineHistory,
     ambient_pet_image_state: crate::pets::PetImageRenderState,
     pet_picker_preview_image_state: crate::pets::PetImageRenderState,
     alt_saved_viewport: Option<ratatui::layout::Rect>,
@@ -582,11 +584,6 @@ pub struct Tui {
     alt_screen_enabled: bool,
     // Keeps unmanaged process stderr writes out of the inline viewport.
     _stderr_guard: terminal_stderr::TerminalStderrGuard,
-}
-
-struct PendingHistoryLines {
-    lines: Vec<HyperlinkLine>,
-    wrap_policy: HistoryLineWrapPolicy,
 }
 
 fn clear_for_viewport_change<B>(terminal: &mut CustomTerminal<B>, new_area: Rect) -> Result<()>
@@ -620,7 +617,7 @@ impl Tui {
             draw_tx,
             event_broker: Arc::new(EventBroker::new()),
             terminal,
-            pending_history_lines: vec![],
+            inline_history: inline_history::InlineHistory::default(),
             ambient_pet_image_state: crate::pets::PetImageRenderState::default(),
             pet_picker_preview_image_state: crate::pets::PetImageRenderState::default(),
             alt_saved_viewport: None,
@@ -826,19 +823,28 @@ impl Tui {
         if lines.is_empty() {
             return;
         }
-        if let Some(last) = self.pending_history_lines.last_mut()
-            && last.wrap_policy == wrap_policy
-        {
-            last.lines.extend(lines);
-        } else {
-            self.pending_history_lines
-                .push(PendingHistoryLines { lines, wrap_policy });
-        }
+        self.inline_history.push(lines, wrap_policy);
         self.frame_requester().schedule_frame();
     }
 
+    /// Drop resize-stale incremental writes without cancelling an atomic replacement.
     pub fn clear_pending_history_lines(&mut self) {
-        self.pending_history_lines.clear();
+        self.inline_history.clear_incremental();
+    }
+
+    /// Drop incremental writes and any queued replacement during an explicit transcript reset.
+    pub(crate) fn discard_pending_history_work(&mut self) {
+        self.inline_history.discard_all();
+    }
+
+    pub(crate) fn queue_inline_history_replacement(
+        &mut self,
+        lines: Vec<HyperlinkLine>,
+        wrap_policy: HistoryLineWrapPolicy,
+        extent: InlineHistoryReplacementExtent,
+    ) {
+        self.inline_history
+            .queue_replacement(lines, wrap_policy, extent);
     }
 
     /// Resize the inline viewport for the resize-reflow path.
@@ -882,33 +888,6 @@ impl Tui {
         }
 
         Ok(needs_full_repaint)
-    }
-
-    /// Write any buffered history lines above the viewport and clear the buffer.
-    fn flush_pending_history_lines(
-        terminal: &mut Terminal,
-        pending_history_lines: &mut Vec<PendingHistoryLines>,
-        is_zellij: bool,
-    ) -> Result<()> {
-        if pending_history_lines.is_empty() {
-            return Ok(());
-        }
-
-        for batch in pending_history_lines.iter() {
-            let mode = if is_zellij && batch.wrap_policy == HistoryLineWrapPolicy::Terminal {
-                InsertHistoryMode::ZellijRaw
-            } else {
-                InsertHistoryMode::Standard
-            };
-            crate::insert_history::insert_history_hyperlink_lines_with_mode_and_wrap_policy(
-                terminal,
-                &batch.lines,
-                mode,
-                batch.wrap_policy,
-            )?;
-        }
-        pending_history_lines.clear();
-        Ok(())
     }
 
     pub fn draw(
@@ -960,11 +939,8 @@ impl Tui {
                 terminal.set_viewport_area(area);
             }
 
-            Self::flush_pending_history_lines(
-                terminal,
-                &mut self.pending_history_lines,
-                self.is_zellij,
-            )?;
+            self.inline_history
+                .flush_incremental(terminal, self.is_zellij)?;
 
             // Update the y position for suspending so Ctrl-Z can place the cursor correctly.
             #[cfg(unix)]
@@ -1068,13 +1044,18 @@ impl Tui {
             }
 
             let terminal = &mut self.terminal;
+            let replacement = self.inline_history.prepare_replacement(terminal)?;
             let needs_full_repaint =
                 Self::update_inline_viewport_for_resize_reflow(terminal, height)?;
-            Self::flush_pending_history_lines(
-                terminal,
-                &mut self.pending_history_lines,
-                self.is_zellij,
-            )?;
+            if let Some(replacement) = replacement {
+                inline_history::InlineHistory::flush_replacement(
+                    terminal,
+                    replacement,
+                    self.is_zellij,
+                )?;
+            }
+            self.inline_history
+                .flush_incremental(terminal, self.is_zellij)?;
 
             if needs_full_repaint {
                 terminal.invalidate_viewport();
