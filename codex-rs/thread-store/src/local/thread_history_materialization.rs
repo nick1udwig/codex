@@ -15,6 +15,35 @@ use super::thread_history::RolloutProjectionStep;
 use crate::ThreadStoreError;
 use crate::ThreadStoreResult;
 
+const CHECKPOINT_REPAIR_SCAN_CHUNK_BYTES: usize = 64 * 1024;
+const CHECKPOINT_REPAIR_SCAN_LIMIT_BYTES: u64 = 16 * 1024 * 1024;
+
+enum ProjectionScan {
+    Complete(Vec<RolloutProjectionStep>, u64),
+    UncoveredOrdinalGap(UncoveredOrdinalGap),
+}
+
+struct UncoveredOrdinalGap {
+    expected_ordinal: u64,
+    actual_ordinal: u64,
+    rejected_line_count: u64,
+}
+
+impl UncoveredOrdinalGap {
+    fn into_error(self, thread_id: ThreadId) -> ThreadStoreError {
+        let Self {
+            expected_ordinal,
+            actual_ordinal,
+            rejected_line_count,
+        } = self;
+        ThreadStoreError::Internal {
+            message: format!(
+                "thread history projection for {thread_id} expected ordinal {expected_ordinal}, got {actual_ordinal}; {rejected_line_count} rejected rollout lines cannot cover that gap"
+            ),
+        }
+    }
+}
+
 pub(super) async fn materialize_to_sqlite(
     store: &LocalThreadStore,
     thread_id: ThreadId,
@@ -45,7 +74,7 @@ pub(super) async fn materialize_to_sqlite(
     let expected_ordinal = projection_state
         .as_ref()
         .map_or(initial_ordinal, |state| state.next_ordinal);
-    let (projections, next_offset) = read_projection_steps(
+    let scan = read_projection_steps(
         rollout_path,
         start_offset,
         expected_ordinal,
@@ -53,14 +82,62 @@ pub(super) async fn materialize_to_sqlite(
         subagent_history_start_ordinal,
     )
     .await?;
+    let (projection_start_offset, projections, next_offset) = match scan {
+        ProjectionScan::Complete(projections, next_offset) => {
+            (start_offset, projections, next_offset)
+        }
+        ProjectionScan::UncoveredOrdinalGap(gap) => {
+            let Some(rewound_offset) =
+                find_ordinal_start_offset(rollout_path, start_offset, gap.expected_ordinal).await?
+            else {
+                return Err(gap.into_error(thread_id));
+            };
+            // An empty projection atomically rewinds only the byte checkpoint. The ordinal and
+            // already-materialized rows remain unchanged for the retry below.
+            super::thread_history::apply_projection(
+                store,
+                thread_id,
+                start_offset,
+                rewound_offset,
+                initial_ordinal,
+                Vec::new(),
+            )
+            .await?;
+            warn!(
+                thread_id = %thread_id,
+                rollout_path = %rollout_path.display(),
+                poisoned_byte_offset = start_offset,
+                repaired_byte_offset = rewound_offset,
+                expected_ordinal = gap.expected_ordinal,
+                actual_ordinal = gap.actual_ordinal,
+                "rewound poisoned thread history projection checkpoint"
+            );
+            match read_projection_steps(
+                rollout_path,
+                rewound_offset,
+                gap.expected_ordinal,
+                thread_id,
+                subagent_history_start_ordinal,
+            )
+            .await?
+            {
+                ProjectionScan::Complete(projections, next_offset) => {
+                    (rewound_offset, projections, next_offset)
+                }
+                ProjectionScan::UncoveredOrdinalGap(gap) => {
+                    return Err(gap.into_error(thread_id));
+                }
+            }
+        }
+    };
     // Empty valid records can still consume bytes through blank complete lines.
-    if projections.is_empty() && start_offset == next_offset {
+    if projections.is_empty() && projection_start_offset == next_offset {
         return Ok(());
     }
     super::thread_history::apply_projection(
         store,
         thread_id,
-        start_offset,
+        projection_start_offset,
         next_offset,
         initial_ordinal,
         projections,
@@ -74,11 +151,11 @@ async fn read_projection_steps(
     expected_ordinal: u64,
     thread_id: ThreadId,
     subagent_history_start_ordinal: Option<u64>,
-) -> ThreadStoreResult<(Vec<RolloutProjectionStep>, u64)> {
+) -> ThreadStoreResult<ProjectionScan> {
     let file_end_offset = match tokio::fs::metadata(rollout_path).await {
         Ok(metadata) => metadata.len(),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound && start_offset == 0 => {
-            return Ok((Vec::new(), 0));
+            return Ok(ProjectionScan::Complete(Vec::new(), 0));
         }
         Err(err) => return Err(thread_store_io_error(err)),
     };
@@ -198,11 +275,11 @@ async fn read_projection_steps(
         };
         let skipped_ordinal_count = ordinal - next_ordinal;
         if skipped_ordinal_count > pending_rejected_line_count {
-            return Err(ThreadStoreError::Internal {
-                message: format!(
-                    "thread history projection for {thread_id} expected ordinal {next_ordinal}, got {ordinal}; {pending_rejected_line_count} rejected rollout lines cannot cover that gap"
-                ),
-            });
+            return Ok(ProjectionScan::UncoveredOrdinalGap(UncoveredOrdinalGap {
+                expected_ordinal: next_ordinal,
+                actual_ordinal: ordinal,
+                rejected_line_count: pending_rejected_line_count,
+            }));
         }
         let changes = if subagent_history_start_ordinal.is_some_and(|start| ordinal < start) {
             ThreadHistoryChangeSet::default()
@@ -270,7 +347,79 @@ async fn read_projection_steps(
         next_offset = line_end_offset;
         line_start_offset = line_end_offset;
     }
-    Ok((projections, next_offset))
+    Ok(ProjectionScan::Complete(projections, next_offset))
+}
+
+async fn find_ordinal_start_offset(
+    rollout_path: &Path,
+    end_offset: u64,
+    target_ordinal: u64,
+) -> ThreadStoreResult<Option<u64>> {
+    let scan_start_offset = end_offset.saturating_sub(CHECKPOINT_REPAIR_SCAN_LIMIT_BYTES);
+    let mut file = tokio::fs::File::open(rollout_path)
+        .await
+        .map_err(thread_store_io_error)?;
+    let mut next_chunk_end = end_offset;
+    let mut chunk = vec![0; CHECKPOINT_REPAIR_SCAN_CHUNK_BYTES];
+    let mut record_reversed = Vec::new();
+    while next_chunk_end > scan_start_offset {
+        let read_start = next_chunk_end
+            .saturating_sub(CHECKPOINT_REPAIR_SCAN_CHUNK_BYTES as u64)
+            .max(scan_start_offset);
+        let read_size = usize::try_from(next_chunk_end - read_start).map_err(|_| {
+            ThreadStoreError::Internal {
+                message: "durable rollout byte offset overflow".to_string(),
+            }
+        })?;
+        file.seek(SeekFrom::Start(read_start))
+            .await
+            .map_err(thread_store_io_error)?;
+        file.read_exact(&mut chunk[..read_size])
+            .await
+            .map_err(thread_store_io_error)?;
+
+        let mut chunk_position = read_size;
+        while let Some(newline_position) = chunk[..chunk_position]
+            .iter()
+            .rposition(|byte| *byte == b'\n')
+        {
+            record_reversed.extend(
+                chunk[newline_position + 1..chunk_position]
+                    .iter()
+                    .rev()
+                    .copied(),
+            );
+            chunk_position = newline_position;
+            if take_reverse_scanned_ordinal(&mut record_reversed) == Some(target_ordinal) {
+                return Ok(Some(
+                    read_start
+                        + u64::try_from(newline_position + 1).map_err(|_| {
+                            ThreadStoreError::Internal {
+                                message: "durable rollout byte offset overflow".to_string(),
+                            }
+                        })?,
+                ));
+            }
+        }
+        record_reversed.extend(chunk[..chunk_position].iter().rev().copied());
+        next_chunk_end = read_start;
+    }
+
+    if scan_start_offset == 0
+        && take_reverse_scanned_ordinal(&mut record_reversed) == Some(target_ordinal)
+    {
+        return Ok(Some(0));
+    }
+    Ok(None)
+}
+
+fn take_reverse_scanned_ordinal(record_reversed: &mut Vec<u8>) -> Option<u64> {
+    record_reversed.reverse();
+    let ordinal = serde_json::from_slice::<serde_json::Value>(record_reversed)
+        .ok()
+        .and_then(|value| value.get("ordinal").and_then(serde_json::Value::as_u64));
+    record_reversed.clear();
+    ordinal
 }
 
 fn thread_store_io_error(err: std::io::Error) -> ThreadStoreError {

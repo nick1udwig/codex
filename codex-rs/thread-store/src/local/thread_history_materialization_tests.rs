@@ -1507,6 +1507,104 @@ ORDER BY turns.rollout_ordinal
 }
 
 #[tokio::test]
+async fn catch_up_repairs_checkpoint_that_skipped_its_expected_ordinal() {
+    let home = TempDir::new().expect("temp dir");
+    let store = projection_store(home.path()).await;
+    let thread_id = ThreadId::default();
+    create_paginated_thread(&store, thread_id).await;
+    store
+        .persist_thread(thread_id, PersistContext::Standard)
+        .await
+        .expect("persist session metadata");
+    store
+        .append_items(AppendThreadItemsParams {
+            thread_id,
+            items: vec![turn_started("turn-1")],
+        })
+        .await
+        .expect("append projected turn start");
+
+    let pool = codex_state::open_thread_history_db(&codex_state::SqliteConfig::new_for_testing(
+        home.path().abs(),
+    ))
+    .await
+    .expect("open thread history db");
+    let checkpoint = projection_state(&pool, thread_id).await;
+    let rollout_path = store
+        .live_rollout_path(thread_id)
+        .await
+        .expect("rollout path");
+    let poisoned_line = format!(
+        "{}{}\n",
+        concat!(
+            r#"{"timestamp":"2025-01-01T00:00:00.000Z","ordinal":2,"type":"event_msg","payload":{"type":"token_count","info":null,"rate_limits":{"limit_id":null,"limit_name":null,"primary":{"used_percent":42.0,"window_minutes":60,"resets_at":1800000000},"#,
+            r#""secondary":null,"credits":null,"individual_limit":null,"spend_control_reached":null,"plan_type":null,"rate_limit_reached_type":null}}}"#,
+        ),
+        " ".repeat(super::CHECKPOINT_REPAIR_SCAN_CHUNK_BYTES),
+    );
+    let final_answer_line = rollout_line(
+        /*ordinal*/ Some(3),
+        completed_item(
+            thread_id,
+            "turn-1",
+            agent_message("final-1", MessagePhase::FinalAnswer),
+        ),
+    );
+    let turn_complete_line = rollout_line(/*ordinal*/ Some(4), turn_completed("turn-1"));
+    append_suffix(
+        rollout_path.as_path(),
+        format!("{poisoned_line}{final_answer_line}\n{turn_complete_line}\n").as_str(),
+    );
+
+    let poisoned_offset = checkpoint.0
+        + i64::try_from(poisoned_line.len()).expect("poisoned line length fits SQLite");
+    sqlx::query(
+        r#"
+UPDATE thread_history_projection_state
+SET next_rollout_byte_offset = ?
+WHERE thread_id = ?
+        "#,
+    )
+    .bind(poisoned_offset)
+    .bind(thread_id.to_string())
+    .execute(&pool)
+    .await
+    .expect("poison projection checkpoint");
+    assert_eq!(
+        projection_state(&pool, thread_id).await,
+        (poisoned_offset, checkpoint.1)
+    );
+
+    store
+        .persist_thread(thread_id, PersistContext::Standard)
+        .await
+        .expect("repair poisoned projection");
+
+    let repaired_turn = sqlx::query_as::<_, (String, String, Option<String>)>(
+        "SELECT turn_id, status, final_agent_item_id FROM thread_turns WHERE thread_id = ?",
+    )
+    .bind(thread_id.to_string())
+    .fetch_one(&pool)
+    .await
+    .expect("read repaired turn");
+    assert_eq!(
+        repaired_turn,
+        (
+            "turn-1".to_string(),
+            "completed".to_string(),
+            Some("final-1".to_string()),
+        )
+    );
+    let rollout_len = i64::try_from(
+        fs::metadata(rollout_path.as_path())
+            .expect("rollout metadata")
+            .len(),
+    )
+    .expect("rollout length fits SQLite");
+    assert_eq!(projection_state(&pool, thread_id).await, (rollout_len, 5));
+}
+
+#[tokio::test]
 async fn next_write_catches_up_unprojected_durable_suffix() {
     let home = TempDir::new().expect("temp dir");
     let store = projection_store(home.path()).await;
